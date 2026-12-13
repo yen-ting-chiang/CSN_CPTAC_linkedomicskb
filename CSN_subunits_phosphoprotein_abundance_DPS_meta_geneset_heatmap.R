@@ -1,43 +1,97 @@
-# CSN_subunits_phosphoprotein_abundance_DPS_meta_geneset_heatmap.R
-# =========================================================================
-# This script generates phosphosite set heatmaps based on DPS meta-analysis
-# results from CSN_subunits_phosphoprotein_abundance_limma_DPS_meta.R.
+################################################################################
+# CSN Subunits Phosphoprotein Abundance Meta-DPS Phosphosite-Set Member Heatmaps
 #
-# For each specified PTMsigDB phosphosite set, it:
-#   1. Identifies phosphosites in the DPS meta results that belong to the set
-#      (via flanking-sequence mapping to PTMsigDB gene_site IDs).
-#   2. Ranks phosphosites by the CSN_SCORE predictor's meta_Z_score.
-#   3. Selects the top or bottom N phosphosites (default 20).
-#   4. Plots a heatmap of meta_Z_scores across all CSN subunit predictors,
-#      with dots indicating meta_BH_FDR < 0.05.
+# Description:
+#   Generate publication-quality phosphosite-level heatmaps of pan-cancer
+#   Liptak-Stouffer meta Z-scores for the top or bottom N phosphosites within
+#   selected PTMsigDB v2.0.0 signatures, ranked by CSN_SCORE meta Z-score.
+#   Consumes outputs from CSN_subunits_phosphoprotein_abundance_limma_DPS_meta.R.
 #
-# Output: .tiff, .pdf, and .csv data files for each heatmap.
-# =========================================================================
+# Output Versions per (stratum, phosphosite set, direction):
+#   1. Full predictors (default filename): Z_CSN_SCORE + subunits + RESIDUAL_*
+#   2. Subunits only (`_subunits_only`): Z_CSN_SCORE + individual subunits
+#      (preserving order and gap between Z_CSN_SCORE and Z_GPS1)
+#   3. Residual subunits only (`_resid_only`): Z_CSN_SCORE + Z_RESIDUAL_*
+#      (preserving order and gap between Z_CSN_SCORE and Z_RESIDUAL_GPS1)
+#   Each version exports 600 DPI LZW TIFF, vector PDF, and matching source CSV
+#   (`*_data.csv`), with exact 1:1 square cells and pure black text throughout.
+################################################################################
+
+# ==============================================================================
+# Section 0: Package Verification and Loading
+# ==============================================================================
+
+required_cran <- c("data.table", "dplyr", "tidyr", "ggplot2", "scales", "openxlsx")
+missing_cran  <- required_cran[!vapply(required_cran, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_cran) > 0L) {
+  stop(
+    "Missing required CRAN package(s). Install via: install.packages(c(",
+    paste(sprintf('"%s"', missing_cran), collapse = ", "), "))",
+    call. = FALSE
+  )
+}
 
 suppressPackageStartupMessages({
+  library(data.table)
   library(dplyr)
-  library(readr)
-  library(ggplot2)
-  library(stringr)
   library(tidyr)
-  library(readxl)
+  library(ggplot2)
+  library(scales)
+  library(openxlsx)
 })
 
-# ---- 1. Global configuration --------------------------------------------
+# ==============================================================================
+# Section 1: Portable Path Resolution and Global Configuration
+# ==============================================================================
 
-BASE_DIR   <- "C:/Users/danny/Documents/R_project/CSN_CPTAC_linkedomicskb"
-INPUT_DIR  <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_limma_DPS_meta")
-OUTPUT_DIR <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_DPS_meta_phosphosite_set_heatmap")
+#' Resolve project root directory portably across macOS, Windows, and Linux
+resolve_base_path <- function() {
+  is_project_root <- function(dir_path) {
+    dir.exists(file.path(dir_path, "CSN_subunits_phosphoprotein_abundance_limma_DPS_meta")) ||
+      file.exists(file.path(dir_path, "data_PTMsigDB_all_sites_v2.0.0.xlsx")) ||
+      file.exists(file.path(dir_path, "CSN_CPTAC_linkedomicskb.Rproj"))
+  }
 
-# PTMsigDB v2.0.0 phosphosite set database
+  if (is_project_root(getwd())) {
+    return(normalizePath(getwd(), winslash = "/"))
+  }
+
+  cmd_args <- commandArgs(trailingOnly = FALSE)
+  file_arg <- grep("^--file=", cmd_args, value = TRUE)
+  if (length(file_arg) > 0L) {
+    script_dir <- dirname(sub("^--file=", "", file_arg[1]))
+    if (is_project_root(script_dir)) {
+      return(normalizePath(script_dir, winslash = "/"))
+    }
+  }
+
+  if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+    ctx_path <- tryCatch(rstudioapi::getSourceEditorContext()$path,
+                         error = function(e) "")
+    if (nzchar(ctx_path)) {
+      script_dir <- dirname(ctx_path)
+      if (is_project_root(script_dir)) {
+        return(normalizePath(script_dir, winslash = "/"))
+      }
+    }
+  }
+
+  stop(
+    "Could not locate project root relative to current working directory (",
+    getwd(), "). Please open CSN_CPTAC_linkedomicskb.Rproj or setwd() ",
+    "to the project root before running this script.",
+    call. = FALSE
+  )
+}
+
+BASE_DIR      <- resolve_base_path()
+INPUT_DIR     <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_limma_DPS_meta")
+OUTPUT_DIR    <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_DPS_meta_phosphosite_set_heatmap")
 PTMSIGDB_FILE <- file.path(BASE_DIR, "data_PTMsigDB_all_sites_v2.0.0.xlsx")
+dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
 
-
-# ---- 2. Define target phosphosite sets -----------------------------------
-
-# Phosphosite sets for which to plot the TOP 20 phosphosites
-# (ranked by CSN_SCORE meta_Z_score in descending order)
-phosphosite_sets_top20 <- c(
+# Target PTMsigDB phosphosite sets
+PHOSPHOSITE_SETS_TOP20 <- c(
   "KINASE-PSP_Akt1/AKT1",
   "KINASE-PSP_PKACA/PRKACA",
   "PATH-NP_EGFR1_PATHWAY",
@@ -47,121 +101,161 @@ phosphosite_sets_top20 <- c(
   "KINASE-iKiP_AKT2"
 )
 
-# Phosphosite sets for which to plot the BOTTOM 20 phosphosites
-# (ranked by CSN_SCORE meta_Z_score in ascending order)
-phosphosite_sets_bottom20 <- c(
+PHOSPHOSITE_SETS_BOTTOM20 <- c(
   "KINASE-PSP_CDK2",
   "KINASE-PSP_CDK1",
   "KINASE-PSP_CDC7"
 )
 
-# Default number of phosphosites to select
-N_SITES <- 20
+N_SITES <- 20L
 
-
-# ---- 3. Predictor order -------------------------------------------------
-
-pred_order <- c(
-  "Z_CSN_SCORE", "Z_GPS1",
-  "Z_COPS2", "Z_COPS3", "Z_COPS4", "Z_COPS5", "Z_COPS6",
-  "Z_COPS7A", "Z_COPS7B", "Z_COPS8", "Z_COPS9",
-  "Z_RESIDUAL_GPS1",
-  "Z_RESIDUAL_COPS2", "Z_RESIDUAL_COPS3", "Z_RESIDUAL_COPS4", "Z_RESIDUAL_COPS5", "Z_RESIDUAL_COPS6",
-  "Z_RESIDUAL_COPS7A", "Z_RESIDUAL_COPS7B", "Z_RESIDUAL_COPS8", "Z_RESIDUAL_COPS9"
+SUBUNIT_PREDS <- paste0(
+  "Z_",
+  c("GPS1", "COPS2", "COPS3", "COPS4", "COPS5",
+    "COPS6", "COPS7A", "COPS7B", "COPS8", "COPS9")
+)
+RESID_PREDS <- paste0(
+  "Z_RESIDUAL_",
+  c("GPS1", "COPS2", "COPS3", "COPS4", "COPS5",
+    "COPS6", "COPS7A", "COPS7B", "COPS8", "COPS9")
 )
 
+PRED_ORDER          <- c("Z_CSN_SCORE", SUBUNIT_PREDS, RESID_PREDS)
+PRED_ORDER_SUBUNITS <- c("Z_CSN_SCORE", SUBUNIT_PREDS)
+PRED_ORDER_RESID    <- c("Z_CSN_SCORE", RESID_PREDS)
 
-# ---- 4. Load PTMsigDB ---------------------------------------------------
+PRED_VARIANTS <- list(
+  all = list(
+    suffix = "",
+    label  = NULL,
+    preds  = PRED_ORDER
+  ),
+  subunits_only = list(
+    suffix = "_subunits_only",
+    label  = "CSN_SCORE & Subunits",
+    preds  = PRED_ORDER_SUBUNITS
+  ),
+  resid_only = list(
+    suffix = "_resid_only",
+    label  = "CSN_SCORE & Residual Subunits",
+    preds  = PRED_ORDER_RESID
+  )
+)
+
+# ==============================================================================
+# Section 2: Load PTMsigDB v2.0.0 (Human Phosphorylation, 15-mer Flanking Sets)
+# ==============================================================================
 
 message("\n============================================================")
-message("  CSN Subunits Phosphoprotein Abundance DPS Meta Phosphosite Set Heatmaps")
+message("  CSN Subunits Phosphoprotein Meta-DPS Phosphosite-Set Heatmaps")
+message("  Project root : ", BASE_DIR)
+message("  Input dir    : ", INPUT_DIR)
+message("  Output dir   : ", OUTPUT_DIR)
 message("============================================================\n")
 
-message("[PTMsigDB] Loading phosphosite sets from: ", PTMSIGDB_FILE)
-
 if (!file.exists(PTMSIGDB_FILE)) {
-  stop("[PTMsigDB] File does not exist: ", PTMSIGDB_FILE)
+  stop("[PTMsigDB] File does not exist: ", PTMSIGDB_FILE, call. = FALSE)
 }
 
-ptmsigdb_raw <- read_xlsx(PTMSIGDB_FILE)
-req_cols <- c("signature", "site.annotation", "site.flanking", "site.direction")
-if (!all(req_cols %in% names(ptmsigdb_raw))) {
-  stop("[PTMsigDB] xlsx is missing necessary fields: ",
-       paste(setdiff(req_cols, names(ptmsigdb_raw)), collapse = ", "))
+sheets <- openxlsx::getSheetNames(PTMSIGDB_FILE)
+if (!("human" %in% sheets)) {
+  stop("[PTMsigDB] Expected worksheet 'human' not found in: ", basename(PTMSIGDB_FILE), call. = FALSE)
 }
 
-# Extract gene_site from site.annotation (e.g., "PPP1R12A_T696:15226371" -> "PPP1R12A_T696")
-ptmsigdb_raw$gene_site <- toupper(sub(":.*$", "", trimws(ptmsigdb_raw$site.annotation)))
-
-# Extract flanking sequence (15-mer) for ID mapping
-ptmsigdb_raw$flanking <- toupper(trimws(ptmsigdb_raw$site.flanking))
-
-# Build flanking-to-gene_site lookup table
-valid_flank <- nzchar(ptmsigdb_raw$flanking) & nzchar(ptmsigdb_raw$gene_site) & nchar(ptmsigdb_raw$flanking) == 15
-flank_lookup <- setNames(ptmsigdb_raw$gene_site[valid_flank], ptmsigdb_raw$flanking[valid_flank])
-flank_lookup <- flank_lookup[!duplicated(names(flank_lookup))]
-
-# Build phosphosite set membership lists (gene_site -> set membership)
-# Each entry: signature name -> vector of unique gene_site IDs (ignoring direction for membership)
-ptmsigdb_sets <- split(ptmsigdb_raw$gene_site, ptmsigdb_raw$signature)
-ptmsigdb_sets <- lapply(ptmsigdb_sets, function(v) unique(v[nzchar(v)]))
-ptmsigdb_sets[lengths(ptmsigdb_sets) == 0] <- NULL
-
-message(sprintf("  PTMsigDB: %d phosphosite sets loaded", length(ptmsigdb_sets)))
-message(sprintf("  Flanking lookup table: %d unique 15-mer entries", length(flank_lookup)))
-
-
-# ---- 5. Helper: map DPS phosphosite IDs to PTMsigDB IDs ------------------
-
-#' Map DPS phosphosite IDs to PTMsigDB gene_site IDs via flanking sequence
-#'
-#' DPS ID format: ENSG...|ENSP...|S27|GLMVCYRTDDEEDLG|1
-#' This function extracts the 15-mer flanking sequence (field 4) and uses the
-#' prebuilt lookup table to find the corresponding PTMsigDB gene_site ID.
-#'
-#' @param dps_ids Character vector of DPS phosphosite IDs
-#' @param lookup Named character vector (flanking -> gene_site)
-#' @return Character vector of PTMsigDB gene_site IDs (NA if no match)
-map_dps_to_ptmsigdb <- function(dps_ids, lookup) {
-  parts <- strsplit(dps_ids, "|", fixed = TRUE)
-
-  # Extract flanking sequence (field 4) and convert to uppercase
-  flanking <- vapply(parts, function(x) {
-    if (length(x) >= 4) toupper(x[4]) else NA_character_
-  }, character(1))
-
-  # Look up gene_site via flanking sequence
-  mapped <- lookup[flanking]
-
-  # Report mapping statistics
-  n_total <- length(dps_ids)
-  n_mapped <- sum(!is.na(mapped))
-  message(sprintf("    ID mapping: %d of %d phosphosites mapped to PTMsigDB (%.1f%%)",
-                  n_mapped, n_total, 100 * n_mapped / n_total))
-
-  mapped
+ptm_raw <- openxlsx::read.xlsx(PTMSIGDB_FILE, sheet = "human")
+req_ptm <- c("signature", "site.annotation", "site.flanking", "site.ptm", "site.direction")
+missing_ptm <- setdiff(req_ptm, names(ptm_raw))
+if (length(missing_ptm) > 0L) {
+  stop("[PTMsigDB] Missing required column(s): ", paste(missing_ptm, collapse = ", "), call. = FALSE)
 }
 
+sig_clean   <- trimws(as.character(ptm_raw$signature))
+ptm_clean   <- tolower(trimws(as.character(ptm_raw$site.ptm)))
+flank_clean <- toupper(trimws(as.character(ptm_raw$site.flanking)))
+dir_clean   <- tolower(trimws(as.character(ptm_raw$site.direction)))
+gs_annot    <- toupper(sub(":.*$", "", trimws(as.character(ptm_raw$site.annotation))))
 
-# ---- 6. Helper: extract predictor name from file path --------------------
+valid_ptm <- !is.na(sig_clean) & nzchar(sig_clean) &
+  !is.na(ptm_clean) & (ptm_clean == "p") &
+  !is.na(flank_clean) & (nchar(flank_clean) == 15L) &
+  !is.na(dir_clean) & (dir_clean %in% c("u", "d"))
+
+ptm_df <- data.frame(
+  signature = sig_clean[valid_ptm],
+  flanking  = flank_clean[valid_ptm],
+  direction = dir_clean[valid_ptm],
+  gene_site = gs_annot[valid_ptm],
+  stringsAsFactors = FALSE
+)
+
+ptmsigdb_flank_sets <- lapply(split(ptm_df$flanking, ptm_df$signature), unique)
+ptmsigdb_flank_sets[lengths(ptmsigdb_flank_sets) == 0L] <- NULL
+
+flank_to_annot <- vapply(
+  split(ptm_df$gene_site, ptm_df$flanking),
+  function(v) {
+    v <- sort(unique(v[!is.na(v) & nzchar(v)]))
+    if (length(v) == 0L) NA_character_ else paste(v, collapse = "/")
+  },
+  character(1)
+)
+
+message(sprintf("[PTMsigDB] Loaded %d human phosphorylation signatures (%d unique 15-mer flanks)",
+                length(ptmsigdb_flank_sets), length(flank_to_annot)))
+
+# ==============================================================================
+# Section 3: Helper Functions
+# ==============================================================================
 
 get_predictor_name <- function(file_path, stratum) {
-  fname <- basename(file_path)
-  # Remove the prefix corresponding to the stratum
+  fname  <- tools::file_path_sans_ext(basename(file_path))
   prefix <- paste0(stratum, "_meta_limma_DPS_predictor_")
-  p_name <- str_remove(fname, prefix)
-  p_name <- str_remove(p_name, "\\.csv$")
-
-  # Format residual names
-  if (str_starts(p_name, "resid_")) {
-    p_name <- str_replace(p_name, "resid_", "RESIDUAL_")
+  p_name <- sub(paste0("^", prefix), "", fname)
+  if (startsWith(p_name, "resid_")) {
+    p_name <- sub("^resid_", "RESIDUAL_", p_name)
   }
-
   paste0("Z_", p_name)
 }
 
+compute_block_xpos <- function(present_preds, gap = 0.4) {
+  block_of <- function(p) {
+    if (p == "Z_CSN_SCORE") return(1L)
+    if (startsWith(p, "Z_RESIDUAL_")) return(3L)
+    2L
+  }
+  pos_map <- numeric(length(present_preds))
+  names(pos_map) <- present_preds
+  pos <- 0
+  prev_block <- NA_integer_
+  for (p in present_preds) {
+    blk <- block_of(p)
+    if (!is.na(prev_block) && blk != prev_block) {
+      pos <- pos + gap
+    }
+    pos <- pos + 1
+    pos_map[p] <- pos
+    prev_block <- blk
+  }
+  pos_map
+}
 
-# ---- 7. Read all predictor CSVs for a specific stratum -------------------
+extract_flanking_15mer <- function(df) {
+  if ("flanking_15mer" %in% names(df)) {
+    return(toupper(trimws(as.character(df$flanking_15mer))))
+  }
+  parts <- data.table::tstrsplit(as.character(df$phospho_site_id), "|", fixed = TRUE)
+  if (length(parts) >= 4L) toupper(trimws(as.character(parts[[4]]))) else rep(NA_character_, nrow(df))
+}
+
+extract_multiplicity <- function(site_ids) {
+  parts <- data.table::tstrsplit(as.character(site_ids), "|", fixed = TRUE)
+  if (length(parts) >= 5L) {
+    mult <- suppressWarnings(as.numeric(parts[[5]]))
+    mult[!is.finite(mult)] <- Inf
+    return(mult)
+  }
+  rep(Inf, length(site_ids))
+}
 
 read_stratum_data <- function(stratum) {
   stratum_dir <- file.path(INPUT_DIR, stratum)
@@ -170,196 +264,234 @@ read_stratum_data <- function(stratum) {
     return(NULL)
   }
 
-  csv_files <- list.files(stratum_dir, pattern = "\\.csv$", full.names = TRUE)
-  if (length(csv_files) == 0) {
-    warning("No CSV files found in: ", stratum_dir)
+  csv_files <- list.files(
+    stratum_dir,
+    pattern    = "_meta_limma_DPS_predictor_.*\\.csv$",
+    full.names = TRUE
+  )
+  if (length(csv_files) == 0L) {
+    warning("No predictor meta-DPS CSV files found in: ", stratum_dir)
     return(NULL)
   }
 
   all_data <- lapply(csv_files, function(file) {
     pred_name <- get_predictor_name(file, stratum)
-    df <- read_csv(file, show_col_types = FALSE)
-    if (all(c("phospho_site_id", "meta_Z_score", "meta_BH_FDR") %in% names(df))) {
-      df %>%
-        select(phospho_site_id, gene_symbol, phospho_site, meta_Z_score, meta_BH_FDR) %>%
-        mutate(predictor = pred_name)
-    } else {
-      NULL
+    df <- tryCatch(data.table::fread(file), error = function(e) NULL)
+    req <- c("phospho_site_id", "gene_symbol", "phospho_site", "meta_Z_score", "meta_BH_FDR")
+    if (is.null(df) || !all(req %in% names(df))) return(NULL)
+
+    if ("is_predictor" %in% names(df)) {
+      df <- df[is.na(is_predictor) | !as.logical(is_predictor)]
     }
+    if (nrow(df) == 0L) return(NULL)
+
+    data.frame(
+      phospho_site_id = as.character(df$phospho_site_id),
+      gene_symbol     = as.character(df$gene_symbol),
+      phospho_site    = as.character(df$phospho_site),
+      flanking_15mer  = extract_flanking_15mer(df),
+      n_datasets      = if ("n_datasets" %in% names(df)) as.numeric(df$n_datasets) else NA_real_,
+      total_samples   = if ("total_samples" %in% names(df)) as.numeric(df$total_samples) else NA_real_,
+      meta_Z_score    = as.numeric(df$meta_Z_score),
+      meta_BH_FDR     = as.numeric(df$meta_BH_FDR),
+      predictor       = pred_name,
+      stringsAsFactors = FALSE
+    )
   })
 
-  bind_rows(all_data)
+  valid_data <- Filter(Negate(is.null), all_data)
+  if (length(valid_data) == 0L) return(NULL)
+  as.data.frame(data.table::rbindlist(valid_data, use.names = TRUE))
 }
 
-
-# ---- 8. Map phosphosite IDs and create display labels --------------------
-
-#' Create a human-readable label for a phosphosite
-#' Combines gene_symbol and phospho_site (e.g., "AKT1_S473")
-make_phosphosite_label <- function(gene_symbol, phospho_site) {
-  paste0(gene_symbol, "_", phospho_site)
-}
-
-
-# ---- 9. Main function to plot phosphosite set heatmap --------------------
-
+#' Plot top or bottom N phosphosite members of a PTMsigDB signature
 plot_phosphosite_set_heatmap <- function(df_long, ps_set_name, stratum,
-                                         direction = "top", n_sites = N_SITES) {
-  if (!(ps_set_name %in% names(ptmsigdb_sets))) {
-    warning("Phosphosite set not found in PTMsigDB: ", ps_set_name)
+                                         direction   = c("top", "bottom"),
+                                         n_sites     = N_SITES,
+                                         pred_subset = PRED_ORDER,
+                                         variant_lbl = NULL) {
+  direction <- match.arg(direction)
+
+  if (!(ps_set_name %in% names(ptmsigdb_flank_sets))) {
+    warning("Phosphosite set not found in PTMsigDB human phospho catalog: ", ps_set_name)
     return(NULL)
   }
 
-  ps_set_members <- ptmsigdb_sets[[ps_set_name]]
-
-  # Map DPS phosphosite IDs to PTMsigDB gene_site IDs
-  unique_phosphosites <- df_long %>%
-    filter(predictor == "Z_CSN_SCORE") %>%
-    distinct(phospho_site_id)
-
-  ptmsigdb_ids <- map_dps_to_ptmsigdb(unique_phosphosites$phospho_site_id, flank_lookup)
-
-  # Create mapping table: phospho_site_id -> ptmsigdb_gene_site
-  id_map <- tibble(
-    phospho_site_id = unique_phosphosites$phospho_site_id,
-    ptmsigdb_gene_site = unname(ptmsigdb_ids)
-  )
-
-  # Filter to phosphosites that belong to this phosphosite set
-  id_map_in_set <- id_map %>%
-    filter(!is.na(ptmsigdb_gene_site), ptmsigdb_gene_site %in% ps_set_members)
-
-  if (nrow(id_map_in_set) == 0) {
-    message("No intersecting phosphosites found for ", ps_set_name, " in ", stratum)
+  ps_flanks <- ptmsigdb_flank_sets[[ps_set_name]]
+  df_sub <- df_long[
+    !is.na(df_long$flanking_15mer) & (df_long$flanking_15mer %in% ps_flanks),
+    , drop = FALSE
+  ]
+  if (nrow(df_sub) == 0L) {
+    message("  No intersecting phosphosites found for ", ps_set_name, " in ", stratum)
     return(NULL)
   }
 
-  # Merge mapping back to data
-  df_sub <- df_long %>%
-    inner_join(id_map_in_set, by = "phospho_site_id")
+  df_sub$display_label      <- paste0(df_sub$gene_symbol, "_", df_sub$phospho_site)
+  df_sub$ptmsigdb_gene_site <- unname(flank_to_annot[df_sub$flanking_15mer])
 
-  if (nrow(df_sub) == 0) {
-    message("No data after joining for ", ps_set_name, " in ", stratum)
+  # Select one canonical phospho_site_id per display_label using strictly
+  # outcome-independent coverage criteria on Z_CSN_SCORE so every heatmap row
+  # tracks a single consistent peptide across all predictors and variants.
+  df_csn <- df_sub[df_sub$predictor == "Z_CSN_SCORE" & is.finite(df_sub$meta_Z_score), , drop = FALSE]
+  if (nrow(df_csn) == 0L) {
+    message("  No Z_CSN_SCORE records found to order phosphosites for ", ps_set_name, " in ", stratum)
     return(NULL)
   }
 
-  # Create display label
-  df_sub <- df_sub %>%
-    mutate(display_label = make_phosphosite_label(gene_symbol, phospho_site))
+  ord_ds   <- ifelse(is.finite(df_csn$n_datasets),    -df_csn$n_datasets,    Inf)
+  ord_tot  <- ifelse(is.finite(df_csn$total_samples), -df_csn$total_samples, Inf)
+  ord_mult <- extract_multiplicity(df_csn$phospho_site_id)
+  df_csn   <- df_csn[order(ord_ds, ord_tot, ord_mult, df_csn$phospho_site_id), , drop = FALSE]
+  df_csn   <- df_csn[!duplicated(df_csn$display_label), , drop = FALSE]
 
-  # Determine phosphosite ordering based on CSN_SCORE meta_Z_score
-  df_csn <- df_sub %>% filter(predictor == "Z_CSN_SCORE")
-  if (nrow(df_csn) == 0) {
-    message("No CSN_SCORE data found to order phosphosites for ", ps_set_name, " in ", stratum)
-    return(NULL)
-  }
-
-  if (direction == "top") {
-    ordered_sites <- df_csn %>%
-      arrange(desc(meta_Z_score)) %>%
-      slice_head(n = n_sites) %>%
-      pull(display_label)
+  df_csn <- if (direction == "top") {
+    df_csn[order(-df_csn$meta_Z_score, df_csn$display_label), , drop = FALSE]
   } else {
-    ordered_sites <- df_csn %>%
-      arrange(meta_Z_score) %>%
-      slice_head(n = n_sites) %>%
-      pull(display_label)
+    df_csn[order(df_csn$meta_Z_score, df_csn$display_label), , drop = FALSE]
   }
 
-  # Filter to the selected phosphosites
-  df_plot <- df_sub %>% filter(display_label %in% ordered_sites)
+  selected_csn   <- utils::head(df_csn, n_sites)
+  selected_ids   <- selected_csn$phospho_site_id
+  ordered_labels <- make.unique(selected_csn$display_label, sep = "#")
+  id_to_label    <- setNames(ordered_labels, selected_ids)
 
-  # Format factors for plotting
-  df_plot$display_label <- factor(df_plot$display_label, levels = rev(ordered_sites))
+  present_preds <- intersect(pred_subset, unique(df_sub$predictor))
+  if (length(present_preds) == 0L) return(NULL)
 
-  present_preds <- intersect(pred_order, unique(df_plot$predictor))
+  df_plot <- df_sub[
+    df_sub$phospho_site_id %in% selected_ids & df_sub$predictor %in% present_preds,
+    , drop = FALSE
+  ]
+  df_plot$display_label <- unname(id_to_label[df_plot$phospho_site_id])
+  df_plot <- df_plot[!duplicated(paste(df_plot$phospho_site_id, df_plot$predictor, sep = "||")), , drop = FALSE]
+  df_plot$display_label <- factor(df_plot$display_label, levels = rev(ordered_labels))
 
-  # Setup x-axis positions and gaps (same layout as template)
-  gap <- 0.4
-  needs_gap1 <- all(c("Z_CSN_SCORE", "Z_GPS1") %in% present_preds)
-  needs_gap2 <- "Z_RESIDUAL_GPS1" %in% present_preds
-
-  pos_map <- list()
-  pos <- 0
-  for (pname in present_preds) {
-    if (pname == "Z_GPS1" && needs_gap1) {
-      pos <- pos + gap
-    }
-    if (pname == "Z_RESIDUAL_GPS1" && needs_gap2) {
-      pos <- pos + gap
-    }
-    pos <- pos + 1
-    pos_map[[pname]] <- pos
-  }
-  pos_map <- unlist(pos_map)
-
+  pos_map <- compute_block_xpos(present_preds, gap = 0.4)
   df_plot$xpos <- unname(pos_map[df_plot$predictor])
 
-  # Colors for heatmap
-  palette <- c(low = "#053061", mid = "#FFFFFF", high = "#67001F")
-  L <- ceiling(max(abs(df_plot$meta_Z_score[is.finite(df_plot$meta_Z_score)]), na.rm = TRUE))
-  if (L == 0 || is.na(L) || is.infinite(L)) L <- 1
+  palette <- if (grepl("interaction", tolower(stratum))) {
+    c(low = "#2E7D32", mid = "#FFFFFF", high = "#FB8C00")
+  } else {
+    c(low = "#053061", mid = "#FFFFFF", high = "#67001F")
+  }
 
-  # Build plot title
-  dir_label <- if (direction == "top") paste0("top ", n_sites) else paste0("bottom ", n_sites)
-  plot_title <- paste0(ps_set_name, " (", dir_label, " by CSN_SCORE)")
+  z_fin <- df_plot$meta_Z_score[is.finite(df_plot$meta_Z_score)]
+  L <- if (length(z_fin) > 0L) ceiling(max(abs(z_fin), na.rm = TRUE)) else 1
+  if (!is.finite(L) || L == 0) L <- 1
 
-  p <- ggplot(df_plot, aes(x = xpos, y = display_label, fill = meta_Z_score)) +
-    geom_tile(width = 1, height = 0.9, color = NA) +
-    geom_point(
-      data = filter(df_plot, is.finite(meta_BH_FDR), meta_BH_FDR < 0.05),
-      aes(x = xpos, y = display_label),
+  dir_label <- sprintf("%s %d", direction, length(ordered_labels))
+  raw_title <- if (is.null(variant_lbl)) {
+    sprintf("%s (%s by CSN_SCORE | %s)", ps_set_name, dir_label, stratum)
+  } else {
+    sprintf("%s (%s by CSN_SCORE | %s | %s)", ps_set_name, dir_label, stratum, variant_lbl)
+  }
+
+  # Compute canvas dimensions for exact 1:1 square cells with unclipped labels
+  n_rows      <- length(ordered_labels)
+  x_span      <- (max(pos_map[present_preds]) - min(pos_map[present_preds])) + 1.2
+  y_span      <- n_rows + 0.2
+  cell_in     <- 0.25
+  max_y_chars <- max(nchar(ordered_labels), na.rm = TRUE)
+  max_x_chars <- max(nchar(present_preds), na.rm = TRUE)
+  left_in     <- max(1.7, min(4.8, max_y_chars * 0.085 + 0.55))
+  right_in    <- max(1.9, max_x_chars * 0.062 + 1.15)
+  W           <- max(5.8, x_span * cell_in + left_in + right_in)
+
+  title_wrapped <- paste(strwrap(raw_title, width = max(36L, floor(W * 8.0))), collapse = "\n")
+  n_title_lines <- length(strsplit(title_wrapped, "\n", fixed = TRUE)[[1]])
+  top_in        <- max(1.7, max_x_chars * 0.068 + 0.75 + n_title_lines * 0.24)
+  bottom_in     <- 0.55
+  H             <- max(4.5, y_span * cell_in + top_in + bottom_in)
+
+  p <- ggplot2::ggplot(df_plot, ggplot2::aes(x = xpos, y = display_label, fill = meta_Z_score)) +
+    ggplot2::geom_tile(width = 0.92, height = 0.92, color = NA) +
+    ggplot2::geom_point(
+      data = dplyr::filter(df_plot, is.finite(meta_BH_FDR) & meta_BH_FDR < 0.05),
+      ggplot2::aes(x = xpos, y = display_label),
       shape = 16, size = 1.6, color = "black", inherit.aes = FALSE
     ) +
-    scale_fill_gradient2(
+    ggplot2::scale_fill_gradient2(
       low = palette[["low"]], mid = palette[["mid"]], high = palette[["high"]],
-      limits = c(-L, L), midpoint = 0, oob = scales::squish, name = "Z Score"
+      limits = c(-L, L), midpoint = 0, oob = scales::squish, name = "Meta Z"
     ) +
-    scale_x_continuous(
-      breaks = unname(pos_map[present_preds]),
-      labels = present_preds, expand = expansion(mult = c(0.01, 0.01)), position = "top"
+    ggplot2::scale_x_continuous(
+      breaks   = unname(pos_map[present_preds]),
+      labels   = present_preds,
+      expand   = ggplot2::expansion(add = c(0.6, 0.6)),
+      position = "top"
     ) +
-    labs(x = NULL, y = NULL, title = plot_title) +
-    theme_minimal(base_size = 11) +
-    theme(
-      panel.grid = element_blank(),
-      axis.text.x.top = element_text(angle = 45, hjust = 0, vjust = 0, size = 9, margin = margin(b = 8)),
-      axis.text.y = element_text(size = 9),
-      legend.position = "right",
-      plot.margin = margin(6, 12, 6, 6),
-      plot.background = element_rect(fill = "white", colour = NA),
-      panel.background = element_rect(fill = "white", colour = NA)
+    ggplot2::scale_y_discrete(
+      expand = ggplot2::expansion(add = c(0.6, 0.6))
     ) +
-    coord_cartesian(clip = "off")
+    ggplot2::labs(
+      x       = NULL,
+      y       = NULL,
+      title   = title_wrapped,
+      caption = "Black dot: meta BH FDR < 0.05"
+    ) +
+    ggplot2::theme_minimal(base_size = 11) +
+    ggplot2::theme(
+      panel.grid        = ggplot2::element_blank(),
+      text              = ggplot2::element_text(color = "black"),
+      plot.title        = ggplot2::element_text(size = 11, face = "bold", color = "black", hjust = 0, margin = ggplot2::margin(b = 8)),
+      plot.subtitle     = ggplot2::element_text(size = 9.5, color = "black", hjust = 0, margin = ggplot2::margin(b = 6)),
+      plot.caption      = ggplot2::element_text(size = 8.5, color = "black", hjust = 1, margin = ggplot2::margin(t = 6)),
+      axis.title        = ggplot2::element_text(color = "black"),
+      axis.text         = ggplot2::element_text(color = "black"),
+      axis.text.x.top   = ggplot2::element_text(angle = 45, hjust = 0, vjust = 0, size = 9, color = "black", margin = ggplot2::margin(b = 8)),
+      axis.text.y       = ggplot2::element_text(size = 9, color = "black"),
+      legend.title      = ggplot2::element_text(size = 10, color = "black"),
+      legend.text       = ggplot2::element_text(size = 9, color = "black"),
+      strip.text        = ggplot2::element_text(color = "black"),
+      legend.position   = "right",
+      plot.margin       = ggplot2::margin(10, 18, 10, 10),
+      plot.background   = ggplot2::element_rect(fill = "white", colour = NA),
+      panel.background  = ggplot2::element_rect(fill = "white", colour = NA)
+    ) +
+    ggplot2::coord_fixed(ratio = 1, clip = "off")
 
-  # Prepare output data (wide format)
   df_wide <- df_plot %>%
-    select(display_label, phospho_site_id, gene_symbol, phospho_site,
-           ptmsigdb_gene_site, predictor, meta_Z_score, meta_BH_FDR) %>%
-    pivot_wider(
-      id_cols = c(display_label, phospho_site_id, gene_symbol, phospho_site, ptmsigdb_gene_site),
-      names_from = predictor,
+    dplyr::mutate(
+      display_label = as.character(display_label),
+      predictor     = factor(predictor, levels = present_preds)
+    ) %>%
+    dplyr::select(
+      display_label, phospho_site_id, gene_symbol, phospho_site,
+      flanking_15mer, ptmsigdb_gene_site, predictor, meta_Z_score, meta_BH_FDR
+    ) %>%
+    tidyr::pivot_wider(
+      id_cols     = c(display_label, phospho_site_id, gene_symbol, phospho_site,
+                      flanking_15mer, ptmsigdb_gene_site),
+      names_from  = predictor,
       values_from = c(meta_Z_score, meta_BH_FDR)
     ) %>%
-    arrange(match(display_label, ordered_sites))
+    dplyr::arrange(match(display_label, ordered_labels))
 
-  n_path <- length(ordered_sites)
-  W <- max(8, length(present_preds) * 0.45)
-  H <- max(6, n_path * 0.22)
+  ord_cols <- c(
+    "display_label", "phospho_site_id", "gene_symbol", "phospho_site",
+    "flanking_15mer", "ptmsigdb_gene_site",
+    intersect(paste0("meta_Z_score_", present_preds), names(df_wide)),
+    intersect(paste0("meta_BH_FDR_",  present_preds), names(df_wide))
+  )
+  df_wide <- df_wide[, ord_cols, drop = FALSE]
 
   list(plot = p, data = df_wide, width = W, height = H)
 }
 
-
-# ---- 10. Wrapper function to run the pipeline for selected strata --------
+# ==============================================================================
+# Section 4: Execute Heatmap Pipeline Across Available Strata (All 3 Variants)
+# ==============================================================================
 
 run_heatmap_pipeline <- function(strata = NULL) {
   dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
 
-  # If strata is NULL, use all available strata
   if (is.null(strata)) {
     strata <- list.dirs(INPUT_DIR, full.names = FALSE, recursive = FALSE)
-    strata <- strata[strata != ""]
+    strata <- strata[nzchar(strata)]
+  }
+  if (length(strata) == 0L) {
+    stop("No stratum subdirectories found in: ", INPUT_DIR, call. = FALSE)
   }
 
   message(sprintf("Will process %d strata: %s", length(strata), paste(strata, collapse = ", ")))
@@ -369,8 +501,7 @@ run_heatmap_pipeline <- function(strata = NULL) {
     message("Processing stratum: ", stratum)
     message("========================================")
     df_long <- read_stratum_data(stratum)
-
-    if (is.null(df_long) || nrow(df_long) == 0) {
+    if (is.null(df_long) || nrow(df_long) == 0L) {
       message("Skipping stratum (no data): ", stratum)
       next
     }
@@ -378,58 +509,88 @@ run_heatmap_pipeline <- function(strata = NULL) {
     stratum_out_dir <- file.path(OUTPUT_DIR, stratum)
     dir.create(stratum_out_dir, recursive = TRUE, showWarnings = FALSE)
 
-    # Process TOP 20 phosphosite sets
-    for (ps_set in phosphosite_sets_top20) {
-      message(sprintf("\n  [%s] Phosphosite set: %s (top %d)", stratum, ps_set, N_SITES))
-      res <- plot_phosphosite_set_heatmap(df_long, ps_set, stratum, direction = "top", n_sites = N_SITES)
-      if (!is.null(res)) {
-        # Sanitize phosphosite set name for filename (replace "/" with "_")
-        ps_set_safe <- gsub("/", "_", ps_set)
-        base_name <- file.path(stratum_out_dir, paste0("heatmap_DPS_", stratum, "_", ps_set_safe, "_top", N_SITES))
-
-        # Save plots
-        ggsave(paste0(base_name, ".tiff"), res$plot, width = res$width, height = res$height,
-               dpi = 600, bg = "white", compression = "lzw")
-        ggsave(paste0(base_name, ".pdf"), res$plot, width = res$width, height = res$height,
-               bg = "white")
-
-        # Save data
-        write_csv(res$data, paste0(base_name, "_data.csv"))
-        message("    Saved outputs for: ", basename(base_name))
+    for (ps_set in PHOSPHOSITE_SETS_TOP20) {
+      message(sprintf("  [%s] Phosphosite set: %s (top %d)", stratum, ps_set, N_SITES))
+      ps_set_safe <- gsub("[/\\\\:]", "_", ps_set)
+      for (vname in names(PRED_VARIANTS)) {
+        vinfo <- PRED_VARIANTS[[vname]]
+        res <- plot_phosphosite_set_heatmap(
+          df_long, ps_set, stratum,
+          direction   = "top",
+          n_sites     = N_SITES,
+          pred_subset = vinfo$preds,
+          variant_lbl = vinfo$label
+        )
+        if (!is.null(res)) {
+          base_name <- file.path(
+            stratum_out_dir,
+            paste0("heatmap_DPS_", stratum, "_", ps_set_safe, "_top", N_SITES, vinfo$suffix)
+          )
+          ggplot2::ggsave(paste0(base_name, ".tiff"), res$plot, width = res$width, height = res$height,
+                          units = "in", dpi = 600, bg = "white", compression = "lzw")
+          ggplot2::ggsave(paste0(base_name, ".pdf"), res$plot, width = res$width, height = res$height,
+                          units = "in", bg = "white")
+          data.table::fwrite(res$data, paste0(base_name, "_data.csv"))
+          message("    Saved: ", basename(base_name))
+        }
       }
     }
 
-    # Process BOTTOM 20 phosphosite sets
-    for (ps_set in phosphosite_sets_bottom20) {
-      message(sprintf("\n  [%s] Phosphosite set: %s (bottom %d)", stratum, ps_set, N_SITES))
-      res <- plot_phosphosite_set_heatmap(df_long, ps_set, stratum, direction = "bottom", n_sites = N_SITES)
-      if (!is.null(res)) {
-        # Sanitize phosphosite set name for filename (replace "/" with "_")
-        ps_set_safe <- gsub("/", "_", ps_set)
-        base_name <- file.path(stratum_out_dir, paste0("heatmap_DPS_", stratum, "_", ps_set_safe, "_bottom", N_SITES))
-
-        # Save plots
-        ggsave(paste0(base_name, ".tiff"), res$plot, width = res$width, height = res$height,
-               dpi = 600, bg = "white", compression = "lzw")
-        ggsave(paste0(base_name, ".pdf"), res$plot, width = res$width, height = res$height,
-               bg = "white")
-
-        # Save data
-        write_csv(res$data, paste0(base_name, "_data.csv"))
-        message("    Saved outputs for: ", basename(base_name))
+    for (ps_set in PHOSPHOSITE_SETS_BOTTOM20) {
+      message(sprintf("  [%s] Phosphosite set: %s (bottom %d)", stratum, ps_set, N_SITES))
+      ps_set_safe <- gsub("[/\\\\:]", "_", ps_set)
+      for (vname in names(PRED_VARIANTS)) {
+        vinfo <- PRED_VARIANTS[[vname]]
+        res <- plot_phosphosite_set_heatmap(
+          df_long, ps_set, stratum,
+          direction   = "bottom",
+          n_sites     = N_SITES,
+          pred_subset = vinfo$preds,
+          variant_lbl = vinfo$label
+        )
+        if (!is.null(res)) {
+          base_name <- file.path(
+            stratum_out_dir,
+            paste0("heatmap_DPS_", stratum, "_", ps_set_safe, "_bottom", N_SITES, vinfo$suffix)
+          )
+          ggplot2::ggsave(paste0(base_name, ".tiff"), res$plot, width = res$width, height = res$height,
+                          units = "in", dpi = 600, bg = "white", compression = "lzw")
+          ggplot2::ggsave(paste0(base_name, ".pdf"), res$plot, width = res$width, height = res$height,
+                          units = "in", bg = "white")
+          data.table::fwrite(res$data, paste0(base_name, "_data.csv"))
+          message("    Saved: ", basename(base_name))
+        }
       }
     }
   }
-
-  message("\n============================================================")
-  message("All heatmaps generated successfully in: ", OUTPUT_DIR)
-  message("============================================================")
 }
 
+if (!dir.exists(INPUT_DIR)) {
+  stop(
+    "Meta-DPS input directory not found: ", INPUT_DIR,
+    "\nPlease run CSN_subunits_phosphoprotein_abundance_limma_DPS_meta.R first.",
+    call. = FALSE
+  )
+}
 
-# ---- 11. Execute ---------------------------------------------------------
-
-# Default execution: Run for all available strata.
-# To run for specific strata only, pass a character vector, e.g.:
-#   run_heatmap_pipeline(strata = c("TP53_all", "TP53_MUT"))
 run_heatmap_pipeline()
+
+# ==============================================================================
+# Section 5: Reproducibility Record
+# ==============================================================================
+
+writeLines(
+  c(
+    paste("Run date:", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")),
+    paste("Project root:", BASE_DIR),
+    paste("Input directory:", INPUT_DIR),
+    paste("PTMsigDB file:", PTMSIGDB_FILE),
+    paste("Output directory:", OUTPUT_DIR),
+    "Variants exported: all, subunits_only, resid_only | Cell aspect ratio: 1:1 | Text color: black",
+    "",
+    utils::capture.output(utils::sessionInfo())
+  ),
+  file.path(OUTPUT_DIR, "sessionInfo.txt")
+)
+
+message("\nAll Meta-DPS phosphosite-set heatmaps generated successfully in: ", OUTPUT_DIR)

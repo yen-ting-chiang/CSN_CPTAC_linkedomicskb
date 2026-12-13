@@ -1,30 +1,103 @@
-## =========================================================================
-## ===== Phosphoprotein Abundance GSEA Cross-Dataset Bubble Plot =====
-## =========================================================================
-## Creates publication-quality cross-dataset bubble plots for phosphoprotein
-## GSEA results (PTMsigDB collection) using ggplot2.
-## Input: GSEA results from CSN_subunits_phosphoprotein_abundance_GSEA.R
-## Output formats: .tiff, .pdf, and .csv
+################################################################################
+# CSN Subunits Phosphoprotein Abundance Cross-Dataset PTM-SEA Bubble Plots
+#
+# Description:
+#   Generate publication-quality cross-cohort PTM-SEA bubble plots for selected
+#   PTMsigDB signature combinations, predictors, and TP53 strata, consuming
+#   per-cohort outputs from CSN_subunits_phosphoprotein_abundance_GSEA.R.
+#
+# Visual Encoding:
+#   - Bubble fill color : Normalized Enrichment Score (NES), symmetric diverging
+#                         scale (Blue-White-Red for main/subgroup strata;
+#                         Green-White-Orange for TP53_interaction).
+#   - Bubble area       : -log10(BH FDR) (floored at minimum positive double).
+#   - Outline thickness : Thick black outline indicates BH FDR < 0.05.
+#
+# Outputs per (combo, stratum, predictor):
+#   - High-resolution TIFF (600 DPI, LZW compression), vector PDF, and
+#     underlying source CSV.
+################################################################################
 
-if (!requireNamespace("ggplot2", quietly = TRUE)) install.packages("ggplot2")
-if (!requireNamespace("data.table", quietly = TRUE)) install.packages("data.table")
+# ==============================================================================
+# Section 0: Package Verification and Loading
+# ==============================================================================
 
-## -------------------------------------------------------------------------
-## Configuration
-## -------------------------------------------------------------------------
-GSEA_PREFIX <- "C:/Users/danny/Documents/R_project/CSN_CPTAC_linkedomicskb/CSN_subunits_phosphoprotein_abundance_GSEA"
-OUTPUT_DIR  <- "C:/Users/danny/Documents/R_project/CSN_CPTAC_linkedomicskb/CSN_subunits_phosphoprotein_abundance_GSEA_cross_dataset_bubble_plot"
+required_cran <- c("data.table", "ggplot2", "scales")
+missing_cran  <- required_cran[!vapply(required_cran, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_cran) > 0L) {
+  stop(
+    "Missing required CRAN package(s). Install via: install.packages(c(",
+    paste(sprintf('"%s"', missing_cran), collapse = ", "), "))",
+    call. = FALSE
+  )
+}
 
-DEFAULT_DATASETS <- c("BRCA", "CCRCC", "COAD", "GBM", "HNSCC", "LSCC", "LUAD", "OV", "PDAC", "UCEC")
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(scales)
+})
 
-## Define combinations of PTMsigDB pathways
-## You can configure your own combinations here.
-## Each combination defines a set of PTMsigDB Hallmark collection pathways
-## to display on the x-axis from left to right.
+# ==============================================================================
+# Section 1: Portable Path Resolution and Global Configuration
+# ==============================================================================
+
+#' Resolve project root directory portably across macOS, Windows, and Linux
+resolve_base_path <- function() {
+  is_project_root <- function(dir_path) {
+    dir.exists(file.path(dir_path, "CSN_subunits_phosphoprotein_abundance_GSEA")) ||
+      file.exists(file.path(dir_path, "CSN_CPTAC_linkedomicskb.Rproj")) ||
+      file.exists(file.path(dir_path, "data_PTMsigDB_all_sites_v2.0.0.xlsx"))
+  }
+
+  if (is_project_root(getwd())) {
+    return(normalizePath(getwd(), winslash = "/"))
+  }
+
+  cmd_args <- commandArgs(trailingOnly = FALSE)
+  file_arg <- grep("^--file=", cmd_args, value = TRUE)
+  if (length(file_arg) > 0L) {
+    script_dir <- dirname(sub("^--file=", "", file_arg[1]))
+    if (is_project_root(script_dir)) {
+      return(normalizePath(script_dir, winslash = "/"))
+    }
+  }
+
+  if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+    ctx_path <- tryCatch(rstudioapi::getSourceEditorContext()$path,
+                         error = function(e) "")
+    if (nzchar(ctx_path)) {
+      script_dir <- dirname(ctx_path)
+      if (is_project_root(script_dir)) {
+        return(normalizePath(script_dir, winslash = "/"))
+      }
+    }
+  }
+
+  stop(
+    "Could not locate project root relative to current working directory (",
+    getwd(), "). Please open CSN_CPTAC_linkedomicskb.Rproj or setwd() ",
+    "to the project root before running this script.",
+    call. = FALSE
+  )
+}
+
+BASE_DIR    <- resolve_base_path()
+GSEA_PREFIX <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_GSEA")
+OUTPUT_DIR  <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_GSEA_cross_dataset_bubble_plot")
+dir.create(OUTPUT_DIR, recursive = TRUE, showWarnings = FALSE)
+
+DEFAULT_DATASETS <- c(
+  "BRCA", "CCRCC", "COAD", "GBM", "HNSCC",
+  "LSCC", "LUAD", "OV", "PDAC", "UCEC"
+)
+# Cohorts excluded from TP53-stratified analyses (< 10 MUT or WT samples)
+DS_SKIP_TP53_STRATIFICATION <- c("CCRCC", "LSCC", "OV")
+
+# User-configurable PTMsigDB signature combinations
 PATHWAY_COMBOS <- list(
   combo1 = c(
     "KINASE-PSP_PKACA/PRKACA",
-    "KINASE-PSP_Akt1/AKT1",
     "PATH-NP_EGFR1_PATHWAY",
     "KINASE-PSP_CDK2"
   ),
@@ -42,218 +115,221 @@ PATHWAY_COMBOS <- list(
   )
 )
 
-## Select which combinations to draw
-## You can specify which combinations to run by modifying this vector.
-COMBOS_TO_RUN <- c("combo1", "combo2")
-
-## Select which stratums to draw
-## You can specify which stratums to run by modifying this vector.
-STRATA_TO_RUN <- c("TP53_all", "TP53_WT", "TP53_MUT", "TP53_interaction")
-
-## Select which predictors to draw
-## You can specify which predictors to run by modifying this vector.
-PREDICTORS_TO_RUN <- c("CSN_SCORE", "COPS7A", "COPS7B")
-
-## Define collection parameter
+COMBOS_TO_RUN      <- c("combo1", "combo2")
+STRATA_TO_RUN      <- c("TP53_all", "TP53_WT", "TP53_MUT", "TP53_interaction")
+PREDICTORS_TO_RUN  <- c("CSN_SCORE", "COPS7A", "COPS7B")
 DEFAULT_COLLECTION <- "PTMsigDB"
 
-## Whether to strip PTMsigDB prefixes (KINASE-PSP_, KINASE-iKiP_, PATH-NP_,
-## PATH-BI_) from x-axis labels. Set to TRUE to remove prefixes.
+# Set to TRUE to strip PTMsigDB category prefixes from x-axis labels
 STRIP_PREFIX <- FALSE
 
-## -------------------------------------------------------------------------
-## Function Definition
-## -------------------------------------------------------------------------
+# ==============================================================================
+# Section 2: Bubble Plot Generator Function
+# ==============================================================================
+
 generate_gsea_bubble_plot <- function(
-  gsea_prefix = GSEA_PREFIX,
-  output_dir = OUTPUT_DIR,
+  gsea_prefix   = GSEA_PREFIX,
+  output_dir    = OUTPUT_DIR,
   stratum,
   predictor,
-  collection = DEFAULT_COLLECTION,
-  strip_prefix = STRIP_PREFIX,
+  collection    = DEFAULT_COLLECTION,
+  strip_prefix  = STRIP_PREFIX,
   genesets,
-  datasets = DEFAULT_DATASETS,
-  color_low = "#2166AC",
-  color_mid = "white",
-  color_high = "#B2182B",
+  datasets      = DEFAULT_DATASETS,
+  color_low     = NULL,
+  color_mid     = "#FFFFFF",
+  color_high    = NULL,
   output_prefix = "GSEA_bubble_plot",
-  width = 8,
-  height = 6,
-  dpi = 300
+  width         = 8,
+  height        = 6,
+  dpi           = 600
 ) {
-  cat(sprintf("===== Generating Phosphoprotein GSEA Bubble Plot =====\n"))
-  cat(sprintf("  Stratum: %s | Predictor: %s\n", stratum, predictor))
-  cat(sprintf("  Gene sets: %s\n", paste(genesets, collapse = ", ")))
-  
-  ## Collect data from all datasets
-  plot_data <- data.frame()
-  
-  for (ds in datasets) {
-    # Expected filename format: BRCA_TP53_all_GSEA_PTMsigDB_predictor_CSN_SCORE.csv
-    filename <- sprintf("%s_%s_GSEA_%s_predictor_%s.csv", ds, stratum, collection, predictor)
-    csv_path <- file.path(gsea_prefix, stratum, ds, filename)
-    
-    if (file.exists(csv_path)) {
-      dt <- tryCatch(
-        data.table::fread(csv_path, na.strings = c("NA", "NaN", "")),
-        error = function(e) NULL
-      )
-      
-      if (!is.null(dt) && nrow(dt) > 0) {
-        ## Filter for selected genesets
-        if ("pathway" %in% names(dt)) {
-          dt_sub <- dt[dt$pathway %in% genesets, ]
-          if (nrow(dt_sub) > 0) {
-            df_sub <- data.frame(
-              dataset = ds,
-              pathway = dt_sub$pathway,
-              NES = as.numeric(dt_sub$NES),
-              padj = as.numeric(dt_sub$padj),
-              stringsAsFactors = FALSE
-            )
-            plot_data <- rbind(plot_data, df_sub)
-          }
-        }
-      }
+  message("===== Generating Phosphoprotein PTM-SEA Bubble Plot =====")
+  message(sprintf("  Stratum: %s | Predictor: %s | Collection: %s", stratum, predictor, collection))
+  message(sprintf("  Signatures: %s", paste(genesets, collapse = ", ")))
+
+  # Restrict cohorts automatically for TP53-stratified strata
+  active_datasets <- if (stratum == "TP53_all") {
+    datasets
+  } else {
+    setdiff(datasets, DS_SKIP_TP53_STRATIFICATION)
+  }
+
+  # Select diverging palette consistent with pipeline heatmaps
+  if (is.null(color_low) || is.null(color_high)) {
+    if (grepl("interaction", tolower(stratum))) {
+      color_low  <- "#2E7D32"
+      color_high <- "#FB8C00"
     } else {
-      cat(sprintf("  [Warning] File not found: %s\n", csv_path))
+      color_low  <- "#2166AC"
+      color_high <- "#B2182B"
     }
   }
-  
-  if (nrow(plot_data) == 0) {
-    cat(sprintf("[ERROR] No data found for bubble plot. Please check parameters.\n"))
+
+  plot_chunks <- list()
+  for (ds in active_datasets) {
+    filename <- sprintf("%s_%s_GSEA_%s_predictor_%s.csv", ds, stratum, collection, predictor)
+    csv_path <- file.path(gsea_prefix, stratum, ds, filename)
+
+    if (!file.exists(csv_path)) {
+      message(sprintf("  [Warning] File not found: %s", csv_path))
+      next
+    }
+
+    dt <- tryCatch(
+      data.table::fread(csv_path, na.strings = c("NA", "NaN", "")),
+      error = function(e) NULL
+    )
+    if (is.null(dt) || nrow(dt) == 0L || !all(c("pathway", "NES", "padj") %in% names(dt))) {
+      next
+    }
+
+    dt_sub <- dt[pathway %in% genesets]
+    if (nrow(dt_sub) > 0L) {
+      plot_chunks[[ds]] <- data.frame(
+        dataset = ds,
+        pathway = as.character(dt_sub$pathway),
+        NES     = as.numeric(dt_sub$NES),
+        padj    = as.numeric(dt_sub$padj),
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+
+  if (length(plot_chunks) == 0L) {
+    message("  [Skip] No matching PTM-SEA records found for this combination.")
     return(invisible(NULL))
   }
-  
-  ## Calculate -log10(padj) for bubble size
-  plot_data$neg_log10_padj <- -log10(plot_data$padj + 1e-300) # Add small value to avoid Inf
-  
-  ## Determine border thickness based on padj
-  plot_data$border_thickness <- ifelse(plot_data$padj < 0.05, 1.5, 0.5)
-  
-  ## Create factor levels for proper ordering
-  plot_data$dataset <- factor(plot_data$dataset, levels = rev(datasets)) # Reverse for y-axis
+
+  plot_data <- as.data.frame(data.table::rbindlist(plot_chunks, use.names = TRUE))
+  plot_data <- plot_data[is.finite(plot_data$NES) & is.finite(plot_data$padj), , drop = FALSE]
+  if (nrow(plot_data) == 0L) {
+    message("  [Skip] No finite NES/padj records remaining.")
+    return(invisible(NULL))
+  }
+
+  padj_clamped <- pmax(plot_data$padj, .Machine$double.xmin)
+  plot_data$neg_log10_padj   <- -log10(padj_clamped)
+  plot_data$is_sig_fdr05     <- plot_data$padj < 0.05
+  plot_data$border_thickness <- ifelse(plot_data$is_sig_fdr05, 1.5, 0.45)
+
+  plot_data$dataset <- factor(plot_data$dataset, levels = rev(active_datasets))
   plot_data$pathway <- factor(plot_data$pathway, levels = genesets)
-  
-  ## Create x-axis labels
-  ## Optionally remove PTMsigDB prefixes: KINASE-PSP_, KINASE-iKiP_, PATH-NP_, PATH-BI_
+
+  # Named label map prevents mislabeling if any signature is absent in a stratum
   if (strip_prefix) {
-    short_labels <- gsub("^KINASE-PSP_", "", genesets)
-    short_labels <- gsub("^KINASE-iKiP_", "", short_labels)
-    short_labels <- gsub("^PATH-NP_", "", short_labels)
-    short_labels <- gsub("^PATH-BI_", "", short_labels)
+    clean_lbl <- gsub("^(KINASE-PSP_|KINASE-iKiP_|PATH-NP_|PATH-BI_|PATH-WP_|PERT-PSP_|PERT-P100_|DISEASE-PSP_)",
+                      "", genesets)
+    short_labels <- setNames(clean_lbl, genesets)
   } else {
-    short_labels <- genesets
+    short_labels <- setNames(genesets, genesets)
   }
-  
-  ## Determine NES range for symmetric color scale
+
   nes_max <- max(abs(plot_data$NES), na.rm = TRUE)
-  if (is.infinite(nes_max) || is.na(nes_max)) {
-    nes_max <- 1
-  }
-  
-  ## Create bubble plot using ggplot2
+  if (!is.finite(nes_max) || nes_max == 0) nes_max <- 1
+
   p <- ggplot2::ggplot(plot_data, ggplot2::aes(x = pathway, y = dataset)) +
-    ggplot2::geom_point(ggplot2::aes(size = neg_log10_padj, fill = NES, stroke = border_thickness),
+    ggplot2::geom_point(
+      ggplot2::aes(size = neg_log10_padj, fill = NES, stroke = border_thickness),
       shape = 21, color = "black"
     ) +
     ggplot2::scale_fill_gradient2(
-      low = color_low,
-      mid = color_mid,
-      high = color_high,
-      midpoint = 0,
-      limits = c(-nes_max, nes_max),
+      low = color_low, mid = color_mid, high = color_high,
+      midpoint = 0, limits = c(-nes_max, nes_max), oob = scales::squish,
       name = "NES"
     ) +
     ggplot2::scale_size_continuous(
       range = c(3, 12),
-      name = expression(-log[10](padj))
+      name  = expression(-log[10](FDR))
     ) +
-    ggplot2::scale_discrete_identity(aesthetics = "stroke") +
+    ggplot2::scale_continuous_identity(aesthetics = "stroke") +
     ggplot2::guides(stroke = "none") +
-    ggplot2::scale_x_discrete(labels = short_labels) +
+    ggplot2::scale_x_discrete(labels = short_labels, drop = FALSE) +
     ggplot2::labs(
-      x = "PTMsigDB Hallmark Collection",
-      y = "Dataset",
-      title = sprintf("Phosphoprotein GSEA Results: %s | %s", stratum, predictor)
+      x       = paste(collection, "Signatures"),
+      y       = "CPTAC Cohort",
+      title   = sprintf("Phosphoprotein PTM-SEA Across CPTAC Cohorts: %s | %s", stratum, predictor),
+      caption = "Thick black outline: BH FDR < 0.05"
     ) +
     ggplot2::theme_classic(base_size = 12) +
     ggplot2::theme(
-      axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, vjust = 1, size = 10),
-      axis.text.y = ggplot2::element_text(size = 10),
-      axis.title = ggplot2::element_text(size = 12, face = "bold"),
-      plot.title = ggplot2::element_text(size = 14, face = "bold", hjust = 0.5),
-      legend.position = "right",
-      legend.title = ggplot2::element_text(size = 10),
-      legend.text = ggplot2::element_text(size = 9),
+      axis.text.x      = ggplot2::element_text(angle = 45, hjust = 1, vjust = 1, size = 10),
+      axis.text.y      = ggplot2::element_text(size = 10),
+      axis.title       = ggplot2::element_text(size = 11.5, face = "bold"),
+      plot.title       = ggplot2::element_text(size = 13, face = "bold", hjust = 0.5),
+      plot.caption     = ggplot2::element_text(size = 9, hjust = 1, color = "grey30"),
+      legend.position  = "right",
+      legend.title     = ggplot2::element_text(size = 10),
+      legend.text      = ggplot2::element_text(size = 9),
       panel.grid.major = ggplot2::element_line(color = "grey90", linewidth = 0.3),
-      plot.margin = ggplot2::margin(10, 10, 10, 10)
+      plot.background  = ggplot2::element_rect(fill = "white", colour = NA),
+      panel.background = ggplot2::element_rect(fill = "white", colour = NA),
+      plot.margin      = ggplot2::margin(10, 12, 10, 10)
     )
-  
-  ## Create output directory
+
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
-  
-  ## Generate output filename
   out_base <- file.path(output_dir, sprintf("%s_%s_%s", output_prefix, stratum, predictor))
-  
-  ## Save as CSV
-  csv_file <- paste0(out_base, ".csv")
-  write.csv(plot_data, csv_file, row.names = FALSE)
-  cat(sprintf("  [Saved] CSV: %s\n", csv_file))
-  
-  ## Save as TIFF (publication quality, 300 DPI)
+
+  csv_file  <- paste0(out_base, ".csv")
   tiff_file <- paste0(out_base, ".tiff")
+  pdf_file  <- paste0(out_base, ".pdf")
+
+  data.table::fwrite(plot_data, csv_file)
   ggplot2::ggsave(
-    filename = tiff_file,
-    plot = p,
-    width = width,
-    height = height,
-    dpi = dpi,
-    compression = "lzw"
+    filename = tiff_file, plot = p,
+    width = width, height = height, units = "in",
+    dpi = dpi, bg = "white", compression = "lzw"
   )
-  cat(sprintf("  [Saved] TIFF: %s\n", tiff_file))
-  
-  ## Save as PDF
-  pdf_file <- paste0(out_base, ".pdf")
   ggplot2::ggsave(
-    filename = pdf_file,
-    plot = p,
-    width = width,
-    height = height
+    filename = pdf_file, plot = p,
+    width = width, height = height, units = "in",
+    bg = "white"
   )
-  cat(sprintf("  [Saved] PDF: %s\n", pdf_file))
-  
-  cat(sprintf("===== Phosphoprotein GSEA Bubble Plot Generation Complete =====\n\n"))
+
+  message(sprintf("  Saved: %s (.csv, .tiff, .pdf)\n", basename(out_base)))
   invisible(list(plot = p, tiff = tiff_file, pdf = pdf_file, csv = csv_file))
 }
 
-## -------------------------------------------------------------------------
-## Execution
-## -------------------------------------------------------------------------
+# ==============================================================================
+# Section 3: Execute Bubble Plot Generation
+# ==============================================================================
 
-## Loop through selected combinations, stratums, and predictors to plot
 for (stratum_name in STRATA_TO_RUN) {
   for (predictor_name in PREDICTORS_TO_RUN) {
     for (combo_name in COMBOS_TO_RUN) {
-      if (combo_name %in% names(PATHWAY_COMBOS)) {
-        genesets <- PATHWAY_COMBOS[[combo_name]]
-        
-        ## Adjust width based on the number of genesets (optional tuning)
-        plot_width <- max(6, length(genesets) * 0.8 + 3)
-        
-        generate_gsea_bubble_plot(
-          stratum = stratum_name,
-          predictor = predictor_name,
-          genesets = genesets,
-          output_prefix = paste0("GSEA_bubble_plot_", combo_name),
-          width = plot_width,
-          height = 6
-        )
-      } else {
-        cat(sprintf("[Warning] Combination '%s' not found in PATHWAY_COMBOS.\n", combo_name))
+      if (!(combo_name %in% names(PATHWAY_COMBOS))) {
+        warning(sprintf("Combination '%s' not found in PATHWAY_COMBOS.", combo_name))
+        next
       }
+      genesets   <- PATHWAY_COMBOS[[combo_name]]
+      plot_width <- max(6.5, length(genesets) * 0.85 + 3.2)
+
+      generate_gsea_bubble_plot(
+        stratum       = stratum_name,
+        predictor     = predictor_name,
+        genesets      = genesets,
+        output_prefix = paste0("GSEA_bubble_plot_", combo_name),
+        width         = plot_width,
+        height        = 6
+      )
     }
   }
 }
 
-cat("All selected phosphoprotein GSEA bubble plots have been generated.\n")
+# ==============================================================================
+# Section 4: Reproducibility Record
+# ==============================================================================
+
+writeLines(
+  c(
+    paste("Run date:", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")),
+    paste("Project root:", BASE_DIR),
+    paste("GSEA input directory:", GSEA_PREFIX),
+    paste("Output directory:", OUTPUT_DIR),
+    "",
+    utils::capture.output(utils::sessionInfo())
+  ),
+  file.path(OUTPUT_DIR, "sessionInfo.txt")
+)
+
+message("All cross-dataset phosphoprotein PTM-SEA bubble plots generated successfully in: ", OUTPUT_DIR)

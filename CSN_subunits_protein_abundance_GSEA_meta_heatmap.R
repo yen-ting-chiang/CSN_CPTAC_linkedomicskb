@@ -1,300 +1,466 @@
-## =========================================================================
-##  CSN Subunits Protein Abundance GSEA Meta-Analysis Heatmaps
-##  Data source: Meta-analysis output from CSN_subunits_protein_abundance_GSEA_meta
-##
-##  Purpose:
-##    Generate heatmaps of GSEA meta-analysis Z-scores, indicating FDR < 0.05
-##    with dots. Combines predictors for the same stratum and collection.
-##    Outputs .tiff, .pdf and the combined data as .csv.
-## =========================================================================
+################################################################################
+# CSN Subunits Protein Abundance Pan-Cancer GSEA Meta-Analysis Heatmaps
+#
+# Description:
+#   Generate publication-quality heatmaps of pan-cancer Liptak-Stouffer GSEA
+#   meta Z-scores across CSN predictors for each TP53 stratum and MSigDB
+#   collection, consuming outputs from CSN_subunits_protein_abundance_GSEA_meta.R.
+#
+# Output Versions per (stratum, collection) [and "_ordered" for stratified strata]:
+#   1. Full predictors (default filename): CSN_SCORE + subunits + resid_*
+#   2. Subunits only (`_subunits_only`): CSN_SCORE + individual subunits
+#      (preserving order and gap between CSN_SCORE and GPS1)
+#   3. Residual subunits only (`_resid_only`): CSN_SCORE + resid_* subunits
+#      (preserving order and gap between CSN_SCORE and resid_GPS1)
+#   Each version exports 600 DPI LZW TIFF, vector PDF, and matching source CSV,
+#   with exact 1:1 square cells and pure black text throughout.
+################################################################################
+
+# ==============================================================================
+# Section 0: Package Verification and Loading
+# ==============================================================================
+
+required_cran <- c("data.table", "dplyr", "ggplot2", "scales")
+missing_cran  <- required_cran[!vapply(required_cran, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_cran) > 0L) {
+  stop(
+    "Missing required CRAN package(s). Install via: install.packages(c(",
+    paste(sprintf('"%s"', missing_cran), collapse = ", "), "))",
+    call. = FALSE
+  )
+}
 
 suppressPackageStartupMessages({
   library(data.table)
   library(dplyr)
   library(ggplot2)
-  library(readr)
+  library(scales)
 })
 
-# ---- 1. Global configuration --------------------------------------------
+# ==============================================================================
+# Section 1: Portable Path Resolution and Global Configuration
+# ==============================================================================
 
-BASE_DIR <- "C:/Users/danny/Documents/R_project/CSN_CPTAC_linkedomicskb"
+#' Resolve project root directory portably across macOS, Windows, and Linux
+resolve_base_path <- function() {
+  is_project_root <- function(dir_path) {
+    dir.exists(file.path(dir_path, "CSN_subunits_protein_abundance_GSEA_meta")) ||
+      file.exists(file.path(dir_path, "CSN_CPTAC_linkedomicskb.Rproj")) ||
+      file.exists(file.path(
+        dir_path, "BRCA",
+        "BRCA_proteomics_gene_abundance_log2_reference_intensity_normalized_Tumor.txt"
+      ))
+  }
+
+  if (is_project_root(getwd())) {
+    return(normalizePath(getwd(), winslash = "/"))
+  }
+
+  cmd_args <- commandArgs(trailingOnly = FALSE)
+  file_arg <- grep("^--file=", cmd_args, value = TRUE)
+  if (length(file_arg) > 0L) {
+    script_dir <- dirname(sub("^--file=", "", file_arg[1]))
+    if (is_project_root(script_dir)) {
+      return(normalizePath(script_dir, winslash = "/"))
+    }
+  }
+
+  if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+    ctx_path <- tryCatch(rstudioapi::getSourceEditorContext()$path,
+                         error = function(e) "")
+    if (nzchar(ctx_path)) {
+      script_dir <- dirname(ctx_path)
+      if (is_project_root(script_dir)) {
+        return(normalizePath(script_dir, winslash = "/"))
+      }
+    }
+  }
+
+  stop(
+    "Could not locate project root relative to current working directory (",
+    getwd(), "). Please open CSN_CPTAC_linkedomicskb.Rproj or setwd() ",
+    "to the project root before running this script.",
+    call. = FALSE
+  )
+}
+
+BASE_DIR  <- resolve_base_path()
 INPUT_DIR <- file.path(BASE_DIR, "CSN_subunits_protein_abundance_GSEA_meta")
-OUT_ROOT <- file.path(BASE_DIR, "CSN_subunits_protein_abundance_GSEA_meta_heatmap")
+OUT_ROOT  <- file.path(BASE_DIR, "CSN_subunits_protein_abundance_GSEA_meta_heatmap")
 
 dir.create(OUT_ROOT, showWarnings = FALSE, recursive = TRUE)
 
-.pred_order_all <- c(
-  "CSN_SCORE", "GPS1", "COPS2", "COPS3", "COPS4", "COPS5", "COPS6",
-  "COPS7A", "COPS7B", "COPS8", "COPS9",
-  "resid_GPS1", "resid_COPS2", "resid_COPS3", "resid_COPS4", 
-  "resid_COPS5", "resid_COPS6", "resid_COPS7A", "resid_COPS7B", 
-  "resid_COPS8", "resid_COPS9"
+SUBUNIT_NAMES <- c(
+  "GPS1", "COPS2", "COPS3", "COPS4", "COPS5",
+  "COPS6", "COPS7A", "COPS7B", "COPS8", "COPS9"
 )
-.pred_order_meta <- paste0("Z_", .pred_order_all)
+RESID_NAMES <- paste0("resid_", SUBUNIT_NAMES)
 
-# ---- 2. Find and aggregate input files ----------------------------------
+PRED_ORDER_ALL          <- c("CSN_SCORE", SUBUNIT_NAMES, RESID_NAMES)
+PRED_ORDER_META         <- paste0("Z_", PRED_ORDER_ALL)
+PRED_ORDER_SUBUNITS     <- paste0("Z_", c("CSN_SCORE", SUBUNIT_NAMES))
+PRED_ORDER_RESID        <- paste0("Z_", c("CSN_SCORE", RESID_NAMES))
 
-message("Scanning for meta-analysis result files in: ", INPUT_DIR)
-all_csvs <- list.files(INPUT_DIR, pattern = "_meta_GSEA_.*_predictor_.*\\.csv$", recursive = TRUE, full.names = TRUE)
+PRED_VARIANTS <- list(
+  all = list(
+    suffix = "",
+    label  = NULL,
+    preds  = PRED_ORDER_META
+  ),
+  subunits_only = list(
+    suffix = "_subunits_only",
+    label  = "CSN_SCORE & Subunits",
+    preds  = PRED_ORDER_SUBUNITS
+  ),
+  resid_only = list(
+    suffix = "_resid_only",
+    label  = "CSN_SCORE & Residual Subunits",
+    preds  = PRED_ORDER_RESID
+  )
+)
 
-if (length(all_csvs) == 0) {
-  stop("No GSEA meta-analysis result files found in: ", INPUT_DIR)
+# ==============================================================================
+# Section 2: Discover and Load Meta-Analysis Input Files
+# ==============================================================================
+
+message("Scanning for GSEA meta-analysis files in: ", INPUT_DIR)
+all_csvs <- list.files(
+  INPUT_DIR,
+  pattern    = "_meta_GSEA_.*_predictor_.*\\.csv$",
+  recursive  = TRUE,
+  full.names = TRUE
+)
+all_csvs <- all_csvs[!grepl("^ALL_strata_", basename(all_csvs))]
+
+if (length(all_csvs) == 0L) {
+  stop(
+    "No GSEA meta-analysis result files found in: ", INPUT_DIR,
+    "\nPlease run CSN_subunits_protein_abundance_GSEA_meta.R first.",
+    call. = FALSE
+  )
 }
 
-message(sprintf("Found %d CSV files. Reading and aggregating...", length(all_csvs)))
+message(sprintf("Found %d CSV files. Loading and aggregating ...", length(all_csvs)))
 dt_list <- lapply(all_csvs, function(f) {
   dt <- try(data.table::fread(f), silent = TRUE)
-  if (inherits(dt, "try-error") || nrow(dt) == 0) return(NULL)
-  
-  # Ensure the necessary columns exist
+  if (inherits(dt, "try-error") || nrow(dt) == 0L) return(NULL)
+
   req_cols <- c("pathway", "collection", "csn_subunit", "meta_Z_score", "meta_BH_FDR")
-  if (all(req_cols %in% names(dt))) {
-    dt_sub <- dt[, ..req_cols]
+  if (!all(req_cols %in% names(dt))) return(NULL)
+
+  keep_cols <- intersect(c("stratum", req_cols), names(dt))
+  dt_sub <- dt[, ..keep_cols]
+  if (!("stratum" %in% names(dt_sub))) {
     dt_sub[, stratum := basename(dirname(f))]
-    return(dt_sub)
-  } else {
-    return(NULL)
   }
+  dt_sub
 })
 
-all_dt <- data.table::rbindlist(dt_list, use.names = TRUE, fill = TRUE)
-
-if (nrow(all_dt) == 0) {
-  stop("No valid data could be read from the CSV files.")
+all_dt <- data.table::rbindlist(Filter(Negate(is.null), dt_list), use.names = TRUE, fill = TRUE)
+if (nrow(all_dt) == 0L) {
+  stop("No valid meta-GSEA rows could be read from CSV files.", call. = FALSE)
 }
 
-# Create Z and predictor columns to match heatmap logic
 all_dt[, predictor := paste0("Z_", csn_subunit)]
-all_dt[, Z := meta_Z_score]
-all_dt[, padj_meta := meta_BH_FDR]
+all_dt[, Z         := as.numeric(meta_Z_score)]
+all_dt[, padj_meta := as.numeric(meta_BH_FDR)]
+all_dt <- unique(all_dt, by = c("stratum", "collection", "predictor", "pathway"))
 
-# Group by stratum and collection
 combinations <- unique(all_dt[, .(stratum, collection)])
+combinations <- combinations[order(stratum, collection)]
 
-# ---- 3. Heatmap functions -----------------------------------------------
+# ==============================================================================
+# Section 3: Heatmap Helper Functions
+# ==============================================================================
 
-.meta_compute_y_order <- function(df_long, coll_tok) {
-  present <- intersect(.pred_order_meta, unique(df_long$predictor))
-  if (length(present) == 0) stop("No available predictors.")
-  
-  df_long <- df_long[predictor %in% present]
-  
-  if ("Z_CSN_SCORE" %in% present) {
-    z_tbl <- unique(df_long[predictor == "Z_CSN_SCORE", .(pathway, Z)])
-    .top_n <- 25
-    .bot_n <- 25
-    if (!identical(toupper(coll_tok), "H")) {
-      keep_up <- head(z_tbl[order(-Z)], .top_n)$pathway
-      keep_dn <- head(z_tbl[order(Z)], .bot_n)$pathway
-      keep <- unique(c(keep_up, keep_dn))
-      if (length(keep) > 0) {
-        df_long <- df_long[pathway %in% keep]
-        z_tbl <- z_tbl[pathway %in% keep]
-      }
-    } else {
-      keep <- z_tbl$pathway
-      df_long <- df_long[pathway %in% keep]
-      z_tbl <- z_tbl[pathway %in% keep]
-    }
+#' Compute x-axis positions with visual gaps separating CSN_SCORE, individual,
+#' and resid_* predictor blocks (robust to any missing subunit)
+compute_block_xpos <- function(present_preds, prefix = "Z_", gap = 0.4) {
+  block_of <- function(p) {
+    if (p == paste0(prefix, "CSN_SCORE")) return(1L)
+    if (startsWith(p, paste0(prefix, "resid_"))) return(3L)
+    2L
   }
-  
-  if ("Z_CSN_SCORE" %in% present) {
-    ord <- unique(df_long[predictor == "Z_CSN_SCORE", .(pathway, Z)])[order(-Z)]$pathway
-  } else {
-    mean_Z <- df_long[, .(m = mean(Z, na.rm = TRUE)), by = pathway]
-    ord <- mean_Z[order(-m)]$pathway
-  }
-  return(ord)
-}
-
-.meta_make_heatmap_plot <- function(df_long, coll_tok, y_order = NULL,
-                                    palette = c(low = "#053061", mid = "#FFFFFF", high = "#67001F")) {
-  present <- intersect(.pred_order_meta, unique(df_long$predictor))
-  if (length(present) == 0) return(NULL)
-  
-  df_long <- df_long[predictor %in% present]
-  
-  if (is.null(y_order)) {
-    if (!identical(toupper(coll_tok), "H") && "Z_CSN_SCORE" %in% present) {
-      .top_n <- 25
-      .bot_n <- 25
-      csn_tbl <- df_long[predictor == "Z_CSN_SCORE"]
-      keep_up <- head(csn_tbl[order(-Z)], .top_n)$pathway
-      keep_dn <- head(csn_tbl[order(Z)], .bot_n)$pathway
-      keep <- unique(c(keep_up, keep_dn))
-      if (length(keep) > 0) {
-        df_long <- df_long[pathway %in% keep]
-      }
-    }
-    y_order <- .meta_compute_y_order(df_long, coll_tok)
-  }
-  
-  df_long <- df_long[pathway %in% y_order]
-  y_levels <- y_order[y_order %in% df_long$pathway]
-  if (length(y_levels) == 0) return(NULL)
-  
-  df_long[, pathway := factor(pathway, levels = rev(y_levels))]
-  
-  gap <- 0.4
-  needs_gap1 <- all(c("Z_CSN_SCORE", "Z_GPS1") %in% present)
-  needs_gap2 <- "Z_resid_GPS1" %in% present
-  
-  pos_map <- numeric(length(present))
-  names(pos_map) <- present
+  pos_map <- numeric(length(present_preds))
+  names(pos_map) <- present_preds
   pos <- 0
-  for (p in present) {
-    if (p == "Z_GPS1" && needs_gap1) pos <- pos + gap
-    if (p == "Z_resid_GPS1" && needs_gap2) pos <- pos + gap
+  prev_block <- NA_integer_
+  for (p in present_preds) {
+    blk <- block_of(p)
+    if (!is.na(prev_block) && blk != prev_block) {
+      pos <- pos + gap
+    }
     pos <- pos + 1
     pos_map[p] <- pos
+    prev_block <- blk
   }
-  
-  df_long[, xpos := pos_map[predictor]]
-  
-  z_fin <- df_long$Z[is.finite(df_long$Z)]
-  L <- if (length(z_fin) > 0) max(abs(z_fin), na.rm = TRUE) else 0
-  if (L == 0) L <- 1
-  
-  sig_data <- df_long[is.finite(padj_meta) & padj_meta < 0.05]
-  
-  p <- ggplot(df_long, aes(x = xpos, y = pathway, fill = Z)) +
-    geom_tile(width = 1, height = 0.9, color = NA) +
-    geom_point(
-      data = sig_data,
-      aes(x = xpos, y = pathway),
-      shape = 16, size = 1.6, color = "black", inherit.aes = FALSE
-    ) +
-    scale_fill_gradient2(
-      low = palette[["low"]], mid = palette[["mid"]], high = palette[["high"]],
-      limits = c(-L, L), midpoint = 0, oob = scales::squish, name = "Z"
-    ) +
-    scale_x_continuous(
-      breaks = pos_map[present],
-      labels = present,
-      expand = expansion(mult = c(0.01, 0.01)),
-      position = "top"
-    ) +
-    labs(x = NULL, y = NULL) +
-    theme_minimal(base_size = 11) +
-    theme(
-      panel.grid = element_blank(),
-      axis.text.x.top = element_text(angle = 45, hjust = 0, vjust = 0, size = 9, margin = margin(b = 8)),
-      axis.text.y = element_text(size = 9),
-      legend.position = "right",
-      plot.margin = margin(6, 12, 6, 6),
-      plot.background = element_rect(fill = "white", colour = NA),
-      panel.background = element_rect(fill = "white", colour = NA)
-    ) +
-    coord_cartesian(clip = "off")
-  
-  n_path <- nlevels(df_long$pathway)
-  W <- max(8, length(present) * 0.45)
-  H <- max(6, n_path * 0.22)
-  
-  list(plot = p, width = W, height = H, data = df_long)
+  pos_map
 }
 
-# ---- 4. Execute plotting ------------------------------------------------
+.meta_compute_y_order <- function(df_long, coll_tok, top_n = 25L, bot_n = 25L) {
+  present <- intersect(PRED_ORDER_META, unique(df_long$predictor))
+  if (length(present) == 0L) stop("No available predictors.")
+
+  df_long <- df_long[predictor %in% present]
+  is_hallmark <- toupper(coll_tok) %in% c("HALLMARK", "H")
+
+  if ("Z_CSN_SCORE" %in% present) {
+    z_tbl <- unique(df_long[predictor == "Z_CSN_SCORE" & is.finite(Z), .(pathway, Z)])
+    if (!is_hallmark && nrow(z_tbl) > (top_n + bot_n)) {
+      keep_up <- head(z_tbl[order(-Z)], top_n)$pathway
+      keep_dn <- head(z_tbl[order(Z)],  bot_n)$pathway
+      z_tbl   <- z_tbl[pathway %in% unique(c(keep_up, keep_dn))]
+    }
+    ord <- z_tbl[order(-Z)]$pathway
+  } else {
+    mean_z <- df_long[is.finite(Z), .(m = mean(Z, na.rm = TRUE)), by = pathway]
+    if (!is_hallmark && nrow(mean_z) > (top_n + bot_n)) {
+      keep_up <- head(mean_z[order(-m)], top_n)$pathway
+      keep_dn <- head(mean_z[order(m)],  bot_n)$pathway
+      mean_z  <- mean_z[pathway %in% unique(c(keep_up, keep_dn))]
+    }
+    ord <- mean_z[order(-m)]$pathway
+  }
+  ord
+}
+
+.meta_make_heatmap_plot <- function(df_long, coll_tok, title_text = NULL,
+                                    y_order = NULL,
+                                    pred_subset = PRED_ORDER_META,
+                                    palette = c(low = "#053061", mid = "#FFFFFF", high = "#67001F")) {
+  present <- intersect(pred_subset, unique(df_long$predictor))
+  if (length(present) == 0L) return(NULL)
+
+  if (is.null(y_order)) {
+    y_order <- .meta_compute_y_order(df_long, coll_tok)
+  }
+
+  df_long  <- data.table::copy(df_long[predictor %in% present & pathway %in% y_order])
+  y_levels <- y_order[y_order %in% df_long$pathway]
+  if (length(y_levels) == 0L) return(NULL)
+
+  df_long[, pathway := factor(pathway, levels = rev(y_levels))]
+  pos_map <- compute_block_xpos(present, prefix = "Z_", gap = 0.4)
+  df_long[, xpos := unname(pos_map[predictor])]
+
+  z_fin <- df_long$Z[is.finite(df_long$Z)]
+  L <- if (length(z_fin) > 0L) max(abs(z_fin), na.rm = TRUE) else 1
+  if (!is.finite(L) || L == 0) L <- 1
+
+  sig_data <- df_long[is.finite(padj_meta) & padj_meta < 0.05]
+
+  # Compute canvas dimensions for exact 1:1 square cells with unclipped labels
+  n_path      <- nlevels(df_long$pathway)
+  x_span      <- (max(pos_map[present]) - min(pos_map[present])) + 1.2
+  y_span      <- n_path + 0.2
+  cell_in     <- 0.24
+  max_y_chars <- max(nchar(as.character(y_levels)), na.rm = TRUE)
+  max_x_chars <- max(nchar(present), na.rm = TRUE)
+  left_in     <- max(1.6, min(6.5, max_y_chars * 0.082 + 0.55))
+  right_in    <- max(1.8, max_x_chars * 0.060 + 1.15)
+  W           <- max(5.5, x_span * cell_in + left_in + right_in)
+
+  title_wrapped <- if (!is.null(title_text) && nzchar(title_text)) {
+    paste(strwrap(title_text, width = max(38L, floor(W * 8.0))), collapse = "\n")
+  } else {
+    NULL
+  }
+  n_title_lines <- if (!is.null(title_wrapped)) length(strsplit(title_wrapped, "\n", fixed = TRUE)[[1]]) else 0L
+  top_in        <- max(1.6, max_x_chars * 0.065 + 0.75 + n_title_lines * 0.24)
+  bottom_in     <- 0.55
+  H             <- max(4.5, y_span * cell_in + top_in + bottom_in)
+
+  p <- ggplot2::ggplot(df_long, ggplot2::aes(x = xpos, y = pathway, fill = Z)) +
+    ggplot2::geom_tile(width = 0.92, height = 0.92, color = NA) +
+    ggplot2::geom_point(
+      data = sig_data,
+      ggplot2::aes(x = xpos, y = pathway),
+      shape = 16, size = 1.6, color = "black", inherit.aes = FALSE
+    ) +
+    ggplot2::scale_fill_gradient2(
+      low = palette[["low"]], mid = palette[["mid"]], high = palette[["high"]],
+      limits = c(-L, L), midpoint = 0, oob = scales::squish, name = "Meta Z"
+    ) +
+    ggplot2::scale_x_continuous(
+      breaks   = unname(pos_map[present]),
+      labels   = present,
+      expand   = ggplot2::expansion(add = c(0.6, 0.6)),
+      position = "top"
+    ) +
+    ggplot2::scale_y_discrete(
+      expand = ggplot2::expansion(add = c(0.6, 0.6))
+    ) +
+    ggplot2::labs(
+      x       = NULL,
+      y       = NULL,
+      title   = title_wrapped,
+      caption = "Black dot: meta BH FDR < 0.05"
+    ) +
+    ggplot2::theme_minimal(base_size = 11) +
+    ggplot2::theme(
+      panel.grid        = ggplot2::element_blank(),
+      text              = ggplot2::element_text(color = "black"),
+      plot.title        = ggplot2::element_text(size = 11, face = "bold", color = "black", hjust = 0, margin = ggplot2::margin(b = 8)),
+      plot.subtitle     = ggplot2::element_text(size = 9.5, color = "black", hjust = 0, margin = ggplot2::margin(b = 6)),
+      plot.caption      = ggplot2::element_text(size = 8.5, color = "black", hjust = 1, margin = ggplot2::margin(t = 6)),
+      axis.title        = ggplot2::element_text(color = "black"),
+      axis.text         = ggplot2::element_text(color = "black"),
+      axis.text.x.top   = ggplot2::element_text(angle = 45, hjust = 0, vjust = 0, size = 9, color = "black", margin = ggplot2::margin(b = 8)),
+      axis.text.y       = ggplot2::element_text(size = 9, color = "black"),
+      legend.title      = ggplot2::element_text(size = 10, color = "black"),
+      legend.text       = ggplot2::element_text(size = 9, color = "black"),
+      strip.text        = ggplot2::element_text(color = "black"),
+      legend.position   = "right",
+      plot.margin       = ggplot2::margin(10, 18, 10, 10),
+      plot.background   = ggplot2::element_rect(fill = "white", colour = NA),
+      panel.background  = ggplot2::element_rect(fill = "white", colour = NA)
+    ) +
+    ggplot2::coord_fixed(ratio = 1, clip = "off")
+
+  list(plot = p, width = W, height = H, data = df_long, present_preds = present)
+}
+
+build_wide_subset <- function(wide_out, plotted_pathways, present_preds) {
+  cols_keep <- c(
+    "pathway",
+    intersect(present_preds, names(wide_out)),
+    intersect(gsub("^Z_", "padj_meta_", present_preds), names(wide_out))
+  )
+  wide_sub <- wide_out[match(rev(plotted_pathways), wide_out$pathway), ..cols_keep]
+  wide_sub
+}
+
+save_heatmap_outputs <- function(res, wide_out, strat_out_dir, out_name) {
+  plotted_pathways <- levels(res$data$pathway)
+  wide_sub <- build_wide_subset(wide_out, plotted_pathways, res$present_preds)
+
+  data.table::fwrite(wide_sub, file.path(strat_out_dir, paste0(out_name, ".csv")))
+  ggplot2::ggsave(
+    file.path(strat_out_dir, paste0(out_name, ".tiff")),
+    res$plot, width = res$width, height = res$height,
+    units = "in", dpi = 600, bg = "white", compression = "lzw"
+  )
+  ggplot2::ggsave(
+    file.path(strat_out_dir, paste0(out_name, ".pdf")),
+    res$plot, width = res$width, height = res$height,
+    units = "in", bg = "white"
+  )
+  message("  Saved ", out_name)
+}
+
+# ==============================================================================
+# Section 4: Generate Heatmaps and Source CSVs (All 3 Predictor Versions)
+# ==============================================================================
 
 for (i in seq_len(nrow(combinations))) {
   strat <- combinations$stratum[i]
-  coll <- combinations$collection[i]
-  
-  message(sprintf("Generating heatmap for Stratum: %s | Collection: %s", strat, coll))
-  
+  coll  <- combinations$collection[i]
+
+  message(sprintf("Generating heatmaps: Stratum = %s | Collection = %s", strat, coll))
   sub_dt <- all_dt[stratum == strat & collection == coll]
-  
-  # Set up palette based on stratum
-  pal_cell <- c(low = "#053061", mid = "#FFFFFF", high = "#67001F") # Blue-White-Red
-  if (grepl("interaction", tolower(strat))) {
-    # Use Green-Purple palette for interaction models
-    pal_cell <- c(low = "#2E7D32", mid = "#FFFFFF", high = "#FB8C00") 
+
+  # Diverging color palette: Blue-White-Red for main/subgroup effects,
+  # Green-White-Orange for TP53 interaction models
+  pal_cell <- if (grepl("interaction", tolower(strat))) {
+    c(low = "#2E7D32", mid = "#FFFFFF", high = "#FB8C00")
+  } else {
+    c(low = "#053061", mid = "#FFFFFF", high = "#67001F")
   }
-  
-  # Create wide data for output CSV
-  wide_z <- dcast(sub_dt, pathway ~ predictor, value.var = "Z")
-  wide_p <- dcast(sub_dt, pathway ~ predictor, value.var = "padj_meta")
-  
+
+  present_all <- intersect(PRED_ORDER_META, unique(sub_dt$predictor))
+  if (length(present_all) == 0L) next
+
+  wide_z <- data.table::dcast(sub_dt, pathway ~ predictor, value.var = "Z")
+  wide_p <- data.table::dcast(sub_dt, pathway ~ predictor, value.var = "padj_meta")
   p_cols <- setdiff(names(wide_p), "pathway")
-  setnames(wide_p, p_cols, gsub("^Z_", "padj_meta_", p_cols))
-  
+  data.table::setnames(wide_p, p_cols, gsub("^Z_", "padj_meta_", p_cols))
   wide_out <- merge(wide_z, wide_p, by = "pathway", all = TRUE)
-  
-  # Sort wide_out rows by Z_CSN_SCORE if available
-  if ("Z_CSN_SCORE" %in% names(wide_out)) {
-    wide_out <- wide_out[order(-Z_CSN_SCORE)]
-  }
-  
+
   strat_out_dir <- file.path(OUT_ROOT, strat)
   dir.create(strat_out_dir, recursive = TRUE, showWarnings = FALSE)
-  
   base_name <- paste0(strat, "_meta_GSEA_heatmap_", coll)
-  
-  # Generate heatmap
-  res <- try(.meta_make_heatmap_plot(sub_dt, coll_tok = coll, palette = pal_cell), silent = TRUE)
-  
-  if (inherits(res, "try-error") || is.null(res)) {
-    message("  Plotting failed or no data for: ", base_name)
-    next
-  }
-  
-  # Filter the wide output to only include pathways that were actually plotted
-  plotted_pathways <- levels(res$data$pathway)
-  wide_out_plotted <- wide_out[pathway %in% plotted_pathways]
-  
-  # Reorder to match plot from top to bottom (y_levels order, which is reversed factor levels)
-  wide_out_plotted <- wide_out_plotted[match(rev(plotted_pathways), wide_out_plotted$pathway)]
-  
-  # Save CSV data corresponding to the heatmap
-  out_csv <- file.path(strat_out_dir, paste0(base_name, ".csv"))
-  fwrite(wide_out_plotted, out_csv)
-  
-  # Save plots
-  out_tiff <- file.path(strat_out_dir, paste0(base_name, ".tiff"))
-  out_pdf <- file.path(strat_out_dir, paste0(base_name, ".pdf"))
-  
-  ggsave(out_tiff, res$plot, width = res$width, height = res$height, units = "in", dpi = 600, bg = "white", compression = "lzw")
-  ggsave(out_pdf, res$plot, width = res$width, height = res$height, units = "in", bg = "white")
-  
-  message("  Saved ", base_name)
-  
-  # Generate ordered version for specific strata based on TP53_all
-  if (strat %in% c("TP53_interaction", "TP53_MUT", "TP53_WT")) {
-    all_strat <- "TP53_all"
-    sub_dt_all <- all_dt[stratum == all_strat & collection == coll]
-    
-    if (nrow(sub_dt_all) > 0) {
-      yo_full <- try(.meta_compute_y_order(sub_dt_all, coll_tok = coll), silent = TRUE)
-      if (!inherits(yo_full, "try-error") && length(yo_full) > 0) {
-        res_ord <- try(.meta_make_heatmap_plot(sub_dt, coll_tok = coll, y_order = yo_full, palette = pal_cell), silent = TRUE)
-        
-        if (!inherits(res_ord, "try-error") && !is.null(res_ord)) {
-          base_name_ord <- paste0(base_name, "_ordered")
-          
-          plotted_pathways_ord <- levels(res_ord$data$pathway)
-          wide_out_plotted_ord <- wide_out[pathway %in% plotted_pathways_ord]
-          wide_out_plotted_ord <- wide_out_plotted_ord[match(rev(plotted_pathways_ord), wide_out_plotted_ord$pathway)]
-          
-          out_csv_ord <- file.path(strat_out_dir, paste0(base_name_ord, ".csv"))
-          fwrite(wide_out_plotted_ord, out_csv_ord)
-          
-          out_tiff_ord <- file.path(strat_out_dir, paste0(base_name_ord, ".tiff"))
-          out_pdf_ord <- file.path(strat_out_dir, paste0(base_name_ord, ".pdf"))
-          
-          ggsave(out_tiff_ord, res_ord$plot, width = res_ord$width, height = res_ord$height, units = "in", dpi = 600, bg = "white", compression = "lzw")
-          ggsave(out_pdf_ord, res_ord$plot, width = res_ord$width, height = res_ord$height, units = "in", bg = "white")
-          
-          message("  Saved ", base_name_ord)
-        } else {
-          message("  Ordered plotting failed or no data for: ", paste0(base_name, "_ordered"))
-        }
+
+  # Compute canonical row ordering once so all 3 predictor versions share rows
+  yo_native <- try(.meta_compute_y_order(sub_dt, coll_tok = coll), silent = TRUE)
+  if (!inherits(yo_native, "try-error") && length(yo_native) > 0L) {
+    for (vname in names(PRED_VARIANTS)) {
+      vinfo <- PRED_VARIANTS[[vname]]
+      ttl <- if (is.null(vinfo$label)) {
+        sprintf("Pan-Cancer Protein GSEA Meta-Analysis (%s | %s)", strat, coll)
       } else {
-        message("  Failed to compute y_order from TP53_all for: ", base_name)
+        sprintf("Pan-Cancer Protein GSEA Meta-Analysis (%s | %s | %s)", strat, coll, vinfo$label)
       }
-    } else {
-      message("  TP53_all data not found to order: ", base_name)
+      res <- try(
+        .meta_make_heatmap_plot(
+          sub_dt,
+          coll_tok    = coll,
+          title_text  = ttl,
+          y_order     = yo_native,
+          pred_subset = vinfo$preds,
+          palette     = pal_cell
+        ),
+        silent = TRUE
+      )
+      if (!inherits(res, "try-error") && !is.null(res)) {
+        save_heatmap_outputs(res, wide_out, strat_out_dir, paste0(base_name, vinfo$suffix))
+      } else {
+        message("  Plotting failed or no data for: ", paste0(base_name, vinfo$suffix))
+      }
+    }
+  } else {
+    message("  Failed to compute y_order for: ", base_name)
+  }
+
+  # Also generate TP53_all-ordered versions for stratified/interaction models
+  if (strat %in% c("TP53_interaction", "TP53_MUT", "TP53_WT")) {
+    sub_dt_all <- all_dt[stratum == "TP53_all" & collection == coll]
+    if (nrow(sub_dt_all) > 0L) {
+      yo_full <- try(.meta_compute_y_order(sub_dt_all, coll_tok = coll), silent = TRUE)
+      if (!inherits(yo_full, "try-error") && length(yo_full) > 0L) {
+        for (vname in names(PRED_VARIANTS)) {
+          vinfo <- PRED_VARIANTS[[vname]]
+          ttl_ord <- if (is.null(vinfo$label)) {
+            sprintf("Pan-Cancer Protein GSEA Meta-Analysis (%s | %s; ordered by TP53_all)", strat, coll)
+          } else {
+            sprintf("Pan-Cancer Protein GSEA Meta-Analysis (%s | %s | %s; ordered by TP53_all)",
+                    strat, coll, vinfo$label)
+          }
+          res_ord <- try(
+            .meta_make_heatmap_plot(
+              sub_dt,
+              coll_tok    = coll,
+              title_text  = ttl_ord,
+              y_order     = yo_full,
+              pred_subset = vinfo$preds,
+              palette     = pal_cell
+            ),
+            silent = TRUE
+          )
+          if (!inherits(res_ord, "try-error") && !is.null(res_ord)) {
+            save_heatmap_outputs(res_ord, wide_out, strat_out_dir,
+                                 paste0(base_name, "_ordered", vinfo$suffix))
+          }
+        }
+      }
     }
   }
 }
 
-message("\nAll heatmaps generated successfully in: ", OUT_ROOT)
+# ==============================================================================
+# Section 5: Reproducibility Record
+# ==============================================================================
+
+writeLines(
+  c(
+    paste("Run date:", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")),
+    paste("Project root:", BASE_DIR),
+    paste("Input directory:", INPUT_DIR),
+    paste("Output directory:", OUT_ROOT),
+    "Variants exported: all, subunits_only, resid_only | Cell aspect ratio: 1:1 | Text color: black",
+    "",
+    utils::capture.output(utils::sessionInfo())
+  ),
+  file.path(OUT_ROOT, "sessionInfo.txt")
+)
+
+message("\nAll GSEA meta-analysis heatmaps generated successfully in: ", OUT_ROOT)

@@ -1,234 +1,279 @@
-## =========================================================================
-##  CSN Subunits Phosphoprotein Abundance Preranked PTM-SEA (Meta-Analysis)
-##  Data source: Meta Limma DPS results from
-##               CSN_subunits_phosphoprotein_abundance_limma_DPS_meta
-##
-##  Purpose:
-##    For each CSN subunit and TP53 stratum, use the meta Z-score
-##    from Stouffer's method as a preranked phosphosite list and perform
-##    PTM-SEA (Phosphorylation-site-level Set Enrichment Analysis) against
-##    PTMsigDB v2.0.0 bi-directional perturbation signatures.
-##
-##  Statistical rationale:
-##    Using a meta Z-score (like Stouffer's Z-score) as the ranking metric for
-##    preranked PTM-SEA is a robust and widely accepted approach in meta-analyses.
-##    The meta Z-score inherently captures both the direction of the effect
-##    and the combined statistical significance across multiple datasets,
-##    making it ideal for identifying consistently enriched phospho-signatures.
-##    References:
-##      Subramanian A et al. (2005) PNAS 102(43):15545-15550.
-##        https://doi.org/10.1073/pnas.0506580102
-##      Willer, C. J. et al. (2010). Bioinformatics, 26(17), 2190-2191.
-##        https://doi.org/10.1093/bioinformatics/btq340
-##
-##  PTM-SEA bi-directional scoring:
-##    PTMsigDB perturbation signatures contain BOTH up- and down-regulated
-##    phosphosites (indicated by site.direction = 'u' or 'd'). To properly
-##    score concordance, we implement bi-directional enrichment:
-##      - For 'u'-tagged sites: original meta_Z_score is used as ranking metric
-##      - For 'd'-tagged sites: sign-flipped meta_Z_score (-Z) is used
-##    This ensures that when data matches the expected perturbation pattern
-##    (u-sites up AND d-sites down), the NES is strongly positive.
-##    Reference: Krug et al., Mol Cell Proteomics, 2019
-##               (DOI: 10.1074/mcp.TIR118.000943)
-##
-##  ID Mapping Strategy:
-##    DPS phosphosite ID format:
-##      ENSG00000067840.12|ENSP00000164640.4|T150|GLMVCYRTDDEEDLG|1
-##      (ENSG | ENSP | residue+position | 15-mer flanking sequence | multiplicity)
-##
-##    PTMsigDB site.annotation format:
-##      PPP1R12A_T696:15226371;20801872
-##      (GENE_SYMBOL_RESIDUE+POSITION:PMIDs)
-##
-##    Matching approach: Use the 15-mer flanking sequence (field 4 of DPS ID)
-##    to look up the corresponding PTMsigDB gene_site ID (from site.annotation).
-## =========================================================================
+################################################################################
+# CSN Subunits Phosphoprotein Abundance Pan-Cancer Meta-DPS PTM-SEA Pipeline
+#
+# Description:
+#   For each TP53 stratum and CSN predictor (individual subunits, CSN_SCORE,
+#   and resid_*), perform preranked phosphosite-level Set Enrichment Analysis
+#   (PTM-SEA) against human phosphorylation signatures in PTMsigDB v2.0.0 using
+#   pan-cancer Liptak-Stouffer `meta_Z_score` rankings from
+#   CSN_subunits_phosphoprotein_abundance_limma_DPS_meta.R.
+#
+# Methodological Specifications:
+#   1. PTMsigDB v2.0.0 curation & 15-mer flanking indexing:
+#      Reads the "human" sheet of data_PTMsigDB_all_sites_v2.0.0.xlsx and
+#      retains strictly phosphorylation sites (`site.ptm == "p"`, 15-mer
+#      flanking sequence, direction in {"u", "d"}). Signatures are indexed
+#      directly by 15-mer flanking sequence (matching Broad's official flanking
+#      PTMsigDB format; Krug et al., 2019), eliminating paralog collisions and
+#      preserving the full measured pan-cancer phosphoproteome universe.
+#   2. Outcome-independent deduplication of duplicate 15-mers:
+#      Rows flagged `is_predictor == TRUE` are excluded. Duplicate 15-mers
+#      across peptides/multiplicities are resolved strictly by outcome-
+#      independent coverage criteria: highest `n_datasets`, then highest
+#      `total_samples`, then deterministic `phospho_site_id` (never max |Z|).
+#   3. Unbiased Krug et al. (2019) PTM-SEA on the original N-site universe:
+#      Avoids `c(Z, -Z)` universe doubling by scoring all signatures on the
+#      original N-site `meta_Z_score` vector:
+#      - Unidirectional 'u'-only signatures: exact multilevel fgsea
+#        (`scoreType = "std"`, `nPermSimple = GSEA_NPERM`, `eps = GSEA_EPS`,
+#        `SerialParam(RNGseed = GSEA_SEED)`).
+#      - Unidirectional 'd'-only signatures: exact multilevel fgsea with
+#        negated ES and NES (positive NES = concordant downregulation).
+#      - Bi-directional ('u' + 'd') signatures: exact Krug et al. (2019)
+#        signed enrichment score `ES = ES(S_u) - ES(S_d)` evaluated against
+#        deterministic disjoint permutation nulls drawn without replacement
+#        from `1..N`, with adaptive two-stage tail refinement
+#        (`GSEA_BIDIR_NPERM_INIT` -> `GSEA_BIDIR_NPERM_MAX`).
+#      Joint BH FDR (`padj`) is computed across all tested signatures per
+#      (stratum, predictor).
+#
+# References:
+#   - Krug K et al. (2019) Mol Cell Proteomics 18(3):576-593.
+#   - Korotkevich G et al. (2021) bioRxiv doi:10.1101/060012.
+#   - Willer CJ, Li Y, Abecasis GR (2010) Bioinformatics 26(17):2190-2191.
+#   - Subramanian A et al. (2005) PNAS 102(43):15545-15550.
+################################################################################
 
-# ---- 0. Load / install required packages ---------------------------------
+# ==============================================================================
+# Section 0: Package Verification and Loading
+# ==============================================================================
 
-required_cran <- c("data.table", "dplyr", "readr", "stringr", "readxl")
-required_bioc <- c("fgsea")
+required_cran <- c("data.table", "dplyr", "openxlsx")
+required_bioc <- c("fgsea", "BiocParallel")
 
-for (pkg in required_cran) {
-  if (!requireNamespace(pkg, quietly = TRUE)) {
-    install.packages(pkg, repos = "https://cloud.r-project.org")
+missing_cran <- required_cran[!vapply(required_cran, requireNamespace, logical(1), quietly = TRUE)]
+missing_bioc <- required_bioc[!vapply(required_bioc, requireNamespace, logical(1), quietly = TRUE)]
+
+if (length(missing_cran) > 0L || length(missing_bioc) > 0L) {
+  msg <- "Missing required R package(s).\n"
+  if (length(missing_cran) > 0L) {
+    msg <- paste0(
+      msg, "  Install CRAN packages: install.packages(c(",
+      paste(sprintf('"%s"', missing_cran), collapse = ", "), "))\n"
+    )
   }
-}
-
-for (pkg in required_bioc) {
-  if (!requireNamespace(pkg, quietly = TRUE)) {
-    if (!requireNamespace("BiocManager", quietly = TRUE)) {
-      install.packages("BiocManager", repos = "https://cloud.r-project.org")
-    }
-    BiocManager::install(pkg, ask = FALSE, update = FALSE)
+  if (length(missing_bioc) > 0L) {
+    msg <- paste0(
+      msg, "  Install Bioconductor packages: BiocManager::install(c(",
+      paste(sprintf('"%s"', missing_bioc), collapse = ", "), "))\n"
+    )
   }
+  stop(msg, call. = FALSE)
 }
 
 suppressPackageStartupMessages({
   library(data.table)
   library(dplyr)
-  library(readr)
-  library(stringr)
-  library(readxl)
+  library(openxlsx)
   library(fgsea)
+  library(BiocParallel)
 })
 
+# ==============================================================================
+# Section 1: Portable Path Resolution and Global Configuration
+# ==============================================================================
 
-# ---- 1. Global configuration --------------------------------------------
-
-BASE_DIR  <- "C:/Users/danny/Documents/R_project/CSN_CPTAC_linkedomicskb"
-DPS_META_ROOT  <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_limma_DPS_meta")
-OUT_ROOT  <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_limma_DPS_meta_GSEA")
-dir.create(OUT_ROOT, showWarnings = FALSE, recursive = TRUE)
-
-
-# ---- 1a. USER CONFIGURABLE: Strata, subunits ----------------------------
-#
-# By default, all available strata and subunits are analysed.
-# To run only a subset, uncomment and modify the vectors below.
-# Example:
-#   STRATA_TO_RUN     <- c("TP53_all")
-#   SUBUNITS_TO_RUN   <- c("GPS1", "COPS5")
-
-STRATA_TO_RUN     <- NULL   # NULL = all available strata
-SUBUNITS_TO_RUN   <- NULL   # NULL = all available subunits
-
-
-# ---- 1b. PTMsigDB configuration -----------------------------------------
-#
-# PTMsigDB v2.0.0 is used as the phosphosite-level gene set collection.
-# The xlsx file contains bi-directional perturbation signatures with
-# site.direction = 'u' (up-regulated) or 'd' (down-regulated).
-
-PTMSIGDB_FILE <- file.path(BASE_DIR, "data_PTMsigDB_all_sites_v2.0.0.xlsx")
-
-
-# ---- 1c. GSEA parameters ------------------------------------------------
-
-GSEA_MIN_SIZE  <- 5L      # minimum gene set size (smaller for PTMsigDB)
-GSEA_MAX_SIZE  <- 500L    # maximum gene set size
-GSEA_NPERM     <- 10000L  # number of permutations for fgsea
-GSEA_SEED      <- 42L     # random seed for reproducibility
-GSEA_EPS       <- 0       # boundary for calculating p-values (0 = exact)
-
-
-# ---- 2. Load PTMsigDB bi-directional gene sets --------------------------
-
-message("\n============================================================")
-message("  CSN Subunits Phosphoprotein Abundance Preranked PTM-SEA (Meta-Analysis)")
-message("  Ranking metric: meta_Z_score (bi-directional)")
-message("  Phosphosite set database: PTMsigDB v2.0.0")
-message("============================================================\n")
-
-message("[PTMsigDB] Loading bi-directional phosphosite sets ...")
-
-#' Read PTMsigDB and build bi-directional pathway lists
-#'
-#' Each PTMsigDB perturbation signature contains phosphosites tagged with
-#' direction ('u' = up-regulated, 'd' = down-regulated after perturbation).
-#' To enable bi-directional scoring with fgsea, this function creates
-#' direction-aware gene_site IDs:
-#'   - 'u'-tagged sites: stored as "GENE_SITE" (no suffix)
-#'   - 'd'-tagged sites: stored as "GENE_SITE;d"
-#'
-#' At runtime, the stats vector is augmented with sign-flipped entries
-#' ("GENE_SITE;d" -> -Z), so fgsea correctly scores concordance.
-#'
-#' @param fp Path to PTMsigDB xlsx file
-#' @return A list with two elements:
-#'   - pathways: named list of character vectors (signature -> direction-aware IDs)
-#'   - flank_lookup: named character vector (flanking_seq -> base gene_site)
-read_ptmsigdb <- function(fp) {
-  if (!file.exists(fp)) {
-    stop("[PTMsigDB] File does not exist: ", fp)
+#' Resolve project root directory portably across macOS, Windows, and Linux
+resolve_base_path <- function() {
+  is_project_root <- function(dir_path) {
+    file.exists(file.path(dir_path, "data_PTMsigDB_all_sites_v2.0.0.xlsx")) ||
+      dir.exists(file.path(dir_path, "CSN_subunits_phosphoprotein_abundance_limma_DPS_meta")) ||
+      file.exists(file.path(dir_path, "CSN_CPTAC_linkedomicskb.Rproj"))
   }
 
-  df <- readxl::read_xlsx(fp)
-  req <- c("signature", "site.annotation", "site.flanking", "site.direction")
-  if (!all(req %in% names(df))) {
-    stop("[PTMsigDB] xlsx is missing necessary fields: ",
-         paste(setdiff(req, names(df)), collapse = ", "))
+  if (is_project_root(getwd())) {
+    return(normalizePath(getwd(), winslash = "/"))
   }
 
-  # Extract gene_site from site.annotation (e.g., "PPP1R12A_T696:15226371" -> "PPP1R12A_T696")
-  gene_site <- toupper(sub(":.*$", "", trimws(df$site.annotation)))
+  cmd_args <- commandArgs(trailingOnly = FALSE)
+  file_arg <- grep("^--file=", cmd_args, value = TRUE)
+  if (length(file_arg) > 0L) {
+    script_dir <- dirname(sub("^--file=", "", file_arg[1]))
+    if (is_project_root(script_dir)) {
+      return(normalizePath(script_dir, winslash = "/"))
+    }
+  }
 
-  # Extract flanking sequence (15-mer)
-  flanking <- toupper(trimws(df$site.flanking))
+  if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+    ctx_path <- tryCatch(rstudioapi::getSourceEditorContext()$path,
+                         error = function(e) "")
+    if (nzchar(ctx_path)) {
+      script_dir <- dirname(ctx_path)
+      if (is_project_root(script_dir)) {
+        return(normalizePath(script_dir, winslash = "/"))
+      }
+    }
+  }
 
-  # Extract site direction (u = up-regulated, d = down-regulated in perturbation)
-  direction <- tolower(trimws(df$site.direction))
-
-  # Build direction-aware gene_site IDs for bi-directional scoring:
-  #   'u'-tagged sites -> "GENE_SITE"   (original Z-score will be used by fgsea)
-  #   'd'-tagged sites -> "GENE_SITE;d" (sign-flipped Z-score will be used)
-  dir_gene_site <- ifelse(direction == "d",
-                          paste0(gene_site, ";d"),
-                          gene_site)
-
-  # Build pathway lists with direction-aware IDs
-  by_sig <- split(dir_gene_site, df$signature)
-  pathways <- lapply(by_sig, function(v) unique(v[nzchar(v)]))
-  pathways[lengths(pathways) == 0] <- NULL
-
-  # Build flanking-to-gene_site lookup (maps to BASE gene_site without direction)
-  # Direction is signature-specific, so the flanking lookup stores only base IDs
-  valid <- nzchar(flanking) & nzchar(gene_site) & nchar(flanking) == 15
-  flank_lookup <- setNames(gene_site[valid], flanking[valid])
-  flank_lookup <- flank_lookup[!duplicated(names(flank_lookup))]
-
-  # Report direction statistics
-  n_up <- sum(direction == "u", na.rm = TRUE)
-  n_dn <- sum(direction == "d", na.rm = TRUE)
-  sigs_with_u <- unique(df$signature[direction == "u"])
-  sigs_with_d <- unique(df$signature[direction == "d"])
-  n_bidir <- length(intersect(sigs_with_u, sigs_with_d))
-
-  message("  [PTMsigDB] Direction breakdown:")
-  message("    Total rows: ", nrow(df))
-  message("    Up-tagged sites (u): ", n_up)
-  message("    Down-tagged sites (d): ", n_dn)
-  message("    Bi-directional signatures (contain both u and d): ",
-          n_bidir, " of ", length(pathways))
-
-  list(pathways = pathways, flank_lookup = flank_lookup)
+  stop(
+    "Could not locate project root relative to current working directory (",
+    getwd(), "). Please open CSN_CPTAC_linkedomicskb.Rproj or setwd() ",
+    "to the project root before running this script.",
+    call. = FALSE
+  )
 }
 
-ptmsigdb_data <- read_ptmsigdb(PTMSIGDB_FILE)
-pathways_ptm  <- ptmsigdb_data$pathways
-flank_lookup  <- ptmsigdb_data$flank_lookup
+BASE_DIR      <- resolve_base_path()
+DPS_META_ROOT <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_limma_DPS_meta")
+OUT_ROOT      <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_limma_DPS_meta_GSEA")
+PTMSIGDB_FILE <- file.path(BASE_DIR, "data_PTMsigDB_all_sites_v2.0.0.xlsx")
+dir.create(OUT_ROOT, showWarnings = FALSE, recursive = TRUE)
 
-message(sprintf("  PTMsigDB: %d phosphosite sets (bi-directional)", length(pathways_ptm)))
-message(sprintf("  Flanking lookup table: %d unique 15-mer entries\n", length(flank_lookup)))
+# ---- 1a. User-configurable subset filters ------------------------------------
+STRATA_TO_RUN   <- NULL
+SUBUNITS_TO_RUN <- NULL
 
-## Store in a named list for consistent iteration (matching template structure)
-all_gene_sets <- list(PTMsigDB = pathways_ptm)
+# ---- 1b. PTM-SEA parameters --------------------------------------------------
+GSEA_MIN_SIZE          <- 5L      # minimum overlapping phosphosites per signature
+GSEA_MAX_SIZE          <- 500L    # maximum overlapping phosphosites per signature
+GSEA_NPERM             <- 10000L  # simple permutation count for multilevel fgsea
+GSEA_BIDIR_NPERM_INIT  <- 5000L   # stage-1 permutation count for bi-directional sets
+GSEA_BIDIR_NPERM_MAX   <- 50000L  # stage-2 refinement count when tail hits < 25
+GSEA_SEED              <- 42L     # deterministic RNG seed
+GSEA_EPS               <- 0       # exact adaptive multilevel p-value boundary
 
+# ==============================================================================
+# Section 2: Load and Curate PTMsigDB v2.0.0 (Human Phosphorylation Only)
+# ==============================================================================
 
-# ---- 3. Discover available Meta DPS result files -------------------------
+message("\n============================================================")
+message("  CSN Subunits Phosphoprotein Meta-DPS Preranked PTM-SEA")
+message("  Project root   : ", BASE_DIR)
+message("  Meta-DPS input : ", DPS_META_ROOT)
+message("  Output root    : ", OUT_ROOT)
+message("  Ranking metric : pan-cancer Liptak-Stouffer meta_Z_score")
+message("  Database       : PTMsigDB v2.0.0 (human, site.ptm == 'p', 15-mer flanking)")
+message("============================================================\n")
 
-## Discover all per-subunit meta DPS files
+read_ptmsigdb_human_phospho <- function(fp) {
+  if (!file.exists(fp)) {
+    stop("[PTMsigDB] File does not exist: ", fp, call. = FALSE)
+  }
+
+  sheets <- openxlsx::getSheetNames(fp)
+  if (!("human" %in% sheets)) {
+    stop("[PTMsigDB] Expected worksheet 'human' not found in: ", basename(fp), call. = FALSE)
+  }
+
+  df <- openxlsx::read.xlsx(fp, sheet = "human")
+  req_cols <- c("signature", "site.annotation", "site.flanking", "site.ptm", "site.direction")
+  missing_cols <- setdiff(req_cols, names(df))
+  if (length(missing_cols) > 0L) {
+    stop("[PTMsigDB] Missing required column(s): ", paste(missing_cols, collapse = ", "), call. = FALSE)
+  }
+
+  n_raw <- nrow(df)
+
+  sig_clean   <- trimws(as.character(df$signature))
+  ptm_clean   <- tolower(trimws(as.character(df$site.ptm)))
+  flank_clean <- toupper(trimws(as.character(df$site.flanking)))
+  dir_clean   <- tolower(trimws(as.character(df$site.direction)))
+  gs_annot    <- toupper(sub(":.*$", "", trimws(as.character(df$site.annotation))))
+
+  keep <- !is.na(sig_clean) & nzchar(sig_clean) &
+    !is.na(ptm_clean) & (ptm_clean == "p") &
+    !is.na(flank_clean) & (nchar(flank_clean) == 15L) &
+    !is.na(dir_clean) & (dir_clean %in% c("u", "d"))
+
+  n_dropped <- sum(!keep)
+  df_valid <- data.frame(
+    signature = sig_clean[keep],
+    flanking  = flank_clean[keep],
+    direction = dir_clean[keep],
+    gene_site = gs_annot[keep],
+    stringsAsFactors = FALSE
+  )
+
+  gs_by_flank <- split(df_valid$gene_site, df_valid$flanking)
+  flank_to_label <- vapply(gs_by_flank, function(v) {
+    v <- sort(unique(v[!is.na(v) & nzchar(v)]))
+    if (length(v) == 0L) return(NA_character_)
+    paste(v, collapse = "/")
+  }, character(1))
+
+  sigs <- sort(unique(df_valid$signature))
+  sig_split <- split(df_valid, df_valid$signature)
+  signatures <- vector("list", length(sigs))
+  names(signatures) <- sigs
+
+  n_conflicts <- 0L
+  n_u_only    <- 0L
+  n_d_only    <- 0L
+  n_bidir     <- 0L
+
+  for (sg in sigs) {
+    sub_df <- sig_split[[sg]]
+    u_set  <- unique(sub_df$flanking[sub_df$direction == "u"])
+    d_set  <- unique(sub_df$flanking[sub_df$direction == "d"])
+
+    conflict <- intersect(u_set, d_set)
+    if (length(conflict) > 0L) {
+      n_conflicts <- n_conflicts + length(conflict)
+      u_set <- setdiff(u_set, conflict)
+      d_set <- setdiff(d_set, conflict)
+    }
+
+    if (length(u_set) == 0L && length(d_set) == 0L) next
+    if (length(u_set) > 0L && length(d_set) == 0L) n_u_only <- n_u_only + 1L
+    if (length(u_set) == 0L && length(d_set) > 0L) n_d_only <- n_d_only + 1L
+    if (length(u_set) > 0L && length(d_set) > 0L)  n_bidir  <- n_bidir + 1L
+
+    signatures[[sg]] <- list(u = u_set, d = d_set)
+  }
+  signatures <- Filter(Negate(is.null), signatures)
+
+  message(sprintf("[PTMsigDB] Loaded human sheet: %d raw rows -> %d valid phospho 15-mer rows (%d non-phospho/invalid dropped)",
+                  n_raw, nrow(df_valid), n_dropped))
+  message(sprintf("[PTMsigDB] Signatures: %d total | %d u-only | %d d-only | %d bi-directional (u+d)",
+                  length(signatures), n_u_only, n_d_only, n_bidir))
+  if (n_conflicts > 0L) {
+    message(sprintf("[PTMsigDB] Removed %d conflicting (simultaneous u & d) signature-site entries", n_conflicts))
+  }
+  message(sprintf("[PTMsigDB] Unique 15-mer flanking sequences: %d\n", length(flank_to_label)))
+
+  list(signatures = signatures, flank_to_label = flank_to_label)
+}
+
+ptmsigdb_data  <- read_ptmsigdb_human_phospho(PTMSIGDB_FILE)
+all_gene_sets  <- list(PTMsigDB = ptmsigdb_data$signatures)
+flank_to_label <- ptmsigdb_data$flank_to_label
+
+# ==============================================================================
+# Section 3: Discover Available Meta-DPS Result Files
+# ==============================================================================
+
 dps_files <- list.files(
   DPS_META_ROOT,
   pattern    = "_meta_limma_DPS_predictor_.*\\.csv$",
   recursive  = TRUE,
   full.names = TRUE
 )
+dps_files <- dps_files[!grepl("^ALL_strata_", basename(dps_files))]
 
-if (length(dps_files) == 0) {
-  stop("No Meta DPS result files found in: ", DPS_META_ROOT,
-       "\nPlease run CSN_subunits_phosphoprotein_abundance_limma_DPS_meta.R first.")
+if (length(dps_files) == 0L) {
+  stop(
+    "No Meta-DPS result files found in: ", DPS_META_ROOT,
+    "\nPlease run CSN_subunits_phosphoprotein_abundance_limma_DPS_meta.R first.",
+    call. = FALSE
+  )
 }
 
-message(sprintf("[Discovery] Found %d per-subunit Meta DPS result files", length(dps_files)))
+message(sprintf("[Discovery] Found %d Meta-DPS result files", length(dps_files)))
 
-## Parse file paths to extract stratum and subunit
 parse_dps_path <- function(filepath) {
   fname <- tools::file_path_sans_ext(basename(filepath))
-  # Pattern: {STRATUM}_meta_limma_DPS_predictor_{SUBUNIT}
-  m <- regmatches(fname, regexec("^(.+?)_meta_limma_DPS_predictor_(.+)$", fname))[[1]]
-  if (length(m) == 3) {
+  m <- regmatches(fname, regexec("^(.+?)_meta_limma_DPS_predictor_(.+)$", fname, perl = TRUE))[[1]]
+  if (length(m) == 3L) {
     return(data.frame(
       filepath = filepath,
       stratum  = m[2],
@@ -236,263 +281,457 @@ parse_dps_path <- function(filepath) {
       stringsAsFactors = FALSE
     ))
   }
-  return(NULL)
+  NULL
 }
 
-file_info_list <- lapply(dps_files, parse_dps_path)
-file_info_list <- file_info_list[!sapply(file_info_list, is.null)]
-file_info <- do.call(rbind, file_info_list)
+file_info_list <- Filter(Negate(is.null), lapply(dps_files, parse_dps_path))
+if (length(file_info_list) == 0L) {
+  stop("No Meta-DPS filenames matched {STRATUM}_meta_limma_DPS_predictor_{SUBUNIT}.csv.", call. = FALSE)
+}
+file_info <- as.data.frame(data.table::rbindlist(file_info_list, use.names = TRUE))
+file_info <- file_info[order(file_info$stratum, file_info$subunit), ]
 rownames(file_info) <- NULL
 
-message(sprintf("[Discovery] Parsed %d valid Meta DPS files across:", nrow(file_info)))
+message(sprintf("[Discovery] Parsed %d valid Meta-DPS files across:", nrow(file_info)))
 message(sprintf("  Strata  : %s", paste(sort(unique(file_info$stratum)), collapse = ", ")))
 message(sprintf("  Subunits: %s", paste(sort(unique(file_info$subunit)), collapse = ", ")))
 
-## Apply user filters
 if (!is.null(STRATA_TO_RUN)) {
-  file_info <- file_info[file_info$stratum %in% STRATA_TO_RUN, ]
+  file_info <- file_info[file_info$stratum %in% STRATA_TO_RUN, , drop = FALSE]
   message(sprintf("[Filter] Strata restricted to: %s", paste(STRATA_TO_RUN, collapse = ", ")))
 }
 if (!is.null(SUBUNITS_TO_RUN)) {
-  file_info <- file_info[file_info$subunit %in% SUBUNITS_TO_RUN, ]
+  file_info <- file_info[file_info$subunit %in% SUBUNITS_TO_RUN, , drop = FALSE]
   message(sprintf("[Filter] Subunits restricted to: %s", paste(SUBUNITS_TO_RUN, collapse = ", ")))
 }
 
-if (nrow(file_info) == 0) {
-  stop("No Meta DPS files remain after applying user filters. Check your configuration.")
+if (nrow(file_info) == 0L) {
+  stop("No Meta-DPS files remain after applying user filters. Check configuration.", call. = FALSE)
 }
+message(sprintf("\n[After filters] Will process %d Meta-DPS files", nrow(file_info)))
 
-message(sprintf("\n[After filters] Will process %d Meta DPS files", nrow(file_info)))
+# ==============================================================================
+# Section 4: Unbiased Krug et al. (2019) PTM-SEA Scoring Helpers
+# ==============================================================================
 
-
-# ---- 4. Helper: map DPS phosphosites to PTMsigDB IDs --------------------
-
-#' Map DPS phosphosite IDs to PTMsigDB gene_site IDs via flanking sequence
-#'
-#' DPS ID format: ENSG00000067840.12|ENSP00000164640.4|T150|GLMVCYRTDDEEDLG|1
-#' This function extracts the 15-mer flanking sequence (field 4) and uses the
-#' prebuilt lookup table to find the corresponding PTMsigDB gene_site ID
-#' (e.g., "PPP1R12A_T696").
-#'
-#' @param dps_ids Character vector of DPS phosphosite IDs
-#' @param lookup Named character vector (flanking -> gene_site)
-#' @return Character vector of PTMsigDB gene_site IDs (NA if no match)
-map_dps_to_ptmsigdb <- function(dps_ids, lookup) {
-  parts <- strsplit(dps_ids, "|", fixed = TRUE)
-
-  # Extract flanking sequence (field 4) and convert to uppercase
-  flanking <- vapply(parts, function(x) {
-    if (length(x) >= 4) toupper(x[4]) else NA_character_
-  }, character(1))
-
-  # Look up gene_site via flanking sequence
-  mapped <- lookup[flanking]
-
-  # Report mapping statistics
-  n_total <- length(dps_ids)
-  n_mapped <- sum(!is.na(mapped))
-  message(sprintf("    ID mapping: %d of %d phosphosites mapped to PTMsigDB (%.1f%%)",
-                  n_mapped, n_total, 100 * n_mapped / n_total))
-
-  mapped
-}
-
-
-# ---- 5. Helper: run PTM-SEA for one DPS file x one collection -----------
-
-#' Run PTM-SEA bi-directional scoring from a Meta DPS table
-#'
-#' Creates an augmented stats vector with sign-flipped entries for 'd'-tagged
-#' sites, enabling bi-directional concordance scoring:
-#'   - "GENE_SITE"   -> original meta_Z_score (for 'u'-tagged pathway members)
-#'   - "GENE_SITE;d" -> -meta_Z_score (sign-flipped, for 'd'-tagged pathway members)
-#'
-#' Interpretation of results:
-#'   - Positive NES: data is CONCORDANT with the perturbation signature
-#'     (u-sites tend to be up AND d-sites tend to be down in data)
-#'   - Negative NES: data is DISCORDANT with the perturbation signature
-#'
-#' @param dps_filepath Path to Meta DPS CSV file
-#' @param stratum     Stratum label
-#' @param subunit     CSN subunit name
-#' @param gs_list     Named list of direction-aware phosphosite sets (from PTMsigDB)
-#' @param coll_label  Collection label for output
-#' @param lookup      Flanking-to-gene_site lookup table (base IDs)
-#' @param min_size    Minimum gene set size
-#' @param max_size    Maximum gene set size
-#' @param n_perm      Number of permutations for fgsea
-#' @param seed        Random seed
-#' @param eps         Boundary for calculating p-values (0 = exact)
-#' @return fgsea result data.frame or NULL
-run_ptmsea_one <- function(dps_filepath, stratum, subunit,
-                           gs_list, coll_label, lookup,
-                           min_size = GSEA_MIN_SIZE,
-                           max_size = GSEA_MAX_SIZE,
-                           n_perm   = GSEA_NPERM,
-                           seed     = GSEA_SEED,
-                           eps      = GSEA_EPS) {
-
-  ## Read Meta DPS results
-  dps_df <- data.table::fread(dps_filepath, header = TRUE)
-
-  ## Filter out the self-predictor row (the CSN subunit predicting itself)
-  if ("is_predictor" %in% names(dps_df)) {
-    dps_df <- dps_df[dps_df$is_predictor == FALSE, ]
+calc_weighted_es <- function(idx, abs_stats, N, return_details = FALSE) {
+  k <- length(idx)
+  if (k == 0L || k >= N) {
+    if (return_details) {
+      return(list(es = 0, top_idx = integer(0), bot_idx = integer(0)))
+    }
+    return(0)
   }
 
-  ## Check required columns
+  idx <- sort.int(idx, method = "quick")
+  w   <- abs_stats[idx]
+  sw  <- sum(w)
+  cw  <- if (sw > 0) cumsum(w) / sw else seq_len(k) / k
+
+  miss_before <- (idx - seq_len(k)) / (N - k)
+  top <- cw - miss_before
+  bot <- c(0, cw[-k]) - miss_before
+
+  max_pos <- max(0, max(top))
+  min_neg <- min(0, min(bot))
+  es <- if (max_pos > abs(min_neg)) {
+    max_pos
+  } else if (abs(min_neg) > max_pos) {
+    min_neg
+  } else {
+    0
+  }
+
+  if (!return_details) return(es)
+
+  top_edge <- if (max_pos > 0) idx[seq_len(which.max(top))] else integer(0)
+  bot_edge <- if (min_neg < 0) idx[seq.int(which.min(bot), k)] else integer(0)
+
+  list(es = es, top_idx = top_edge, bot_idx = bot_edge)
+}
+
+format_ptm_leading_edge <- function(flanks, tag, label_map) {
+  if (length(flanks) == 0L) return(character(0))
+  lbls <- unname(label_map[flanks])
+  miss <- is.na(lbls) | !nzchar(lbls)
+  lbls[miss] <- flanks[miss]
+  paste0(lbls, "(", tag, ")")
+}
+
+run_bidirectional_ptmsea <- function(bidir_list, stats_sorted, label_map,
+                                     n_perm_init = GSEA_BIDIR_NPERM_INIT,
+                                     n_perm_max  = GSEA_BIDIR_NPERM_MAX,
+                                     seed        = GSEA_SEED) {
+  if (length(bidir_list) == 0L) return(NULL)
+
+  N         <- length(stats_sorted)
+  abs_stats <- abs(stats_sorted)
+  flk_names <- names(stats_sorted)
+  flk_pos   <- setNames(seq_len(N), flk_names)
+
+  n_sigs <- length(bidir_list)
+  obs_list <- vector("list", n_sigs)
+  names(obs_list) <- names(bidir_list)
+
+  for (sg in names(bidir_list)) {
+    iu <- unname(flk_pos[bidir_list[[sg]]$u])
+    id <- unname(flk_pos[bidir_list[[sg]]$d])
+    iu <- iu[!is.na(iu)]
+    id <- id[!is.na(id)]
+
+    det_u <- calc_weighted_es(iu, abs_stats, N, return_details = TRUE)
+    det_d <- calc_weighted_es(id, abs_stats, N, return_details = TRUE)
+    es_bi <- det_u$es - det_d$es
+
+    if (es_bi >= 0) {
+      le_u <- if (det_u$es > 0) flk_names[det_u$top_idx] else character(0)
+      le_d <- if (det_d$es < 0) flk_names[det_d$bot_idx] else character(0)
+    } else {
+      le_u <- if (det_u$es < 0) flk_names[det_u$bot_idx] else character(0)
+      le_d <- if (det_d$es > 0) flk_names[det_d$top_idx] else character(0)
+    }
+    le_fmt <- c(
+      format_ptm_leading_edge(le_u, "up", label_map),
+      format_ptm_leading_edge(le_d, "dn", label_map)
+    )
+
+    obs_list[[sg]] <- list(
+      pathway      = sg,
+      ku           = length(iu),
+      kd           = length(id),
+      size         = length(iu) + length(id),
+      es           = es_bi,
+      leading_edge = paste(le_fmt, collapse = ";")
+    )
+  }
+
+  draw_null_es <- function(ku, kd, B) {
+    ktot  <- ku + kd
+    out   <- numeric(B)
+    u_seq <- seq_len(ku)
+    d_seq <- seq.int(ku + 1L, ktot)
+    for (b in seq_len(B)) {
+      draw <- sample.int(N, ktot)
+      out[b] <- calc_weighted_es(draw[u_seq], abs_stats, N) -
+                calc_weighted_es(draw[d_seq], abs_stats, N)
+    }
+    out
+  }
+
+  pair_keys <- vapply(obs_list, function(x) paste(x$ku, x$kd, sep = "_"), character(1))
+  uniq_keys <- sort(unique(pair_keys))
+
+  set.seed(as.integer(seed) + 10007L)
+  null_cache <- vector("list", length(uniq_keys))
+  names(null_cache) <- uniq_keys
+
+  for (pk in uniq_keys) {
+    parts <- as.integer(strsplit(pk, "_", fixed = TRUE)[[1]])
+    null_cache[[pk]] <- draw_null_es(parts[1], parts[2], n_perm_init)
+  }
+
+  rows_out <- vector("list", n_sigs)
+  for (idx_sg in seq_len(n_sigs)) {
+    ob <- obs_list[[idx_sg]]
+    pk <- pair_keys[idx_sg]
+    null_es <- null_cache[[pk]]
+
+    eval_null <- function(es_val, perm_vec) {
+      if (es_val > 0) {
+        pos_v <- perm_vec[perm_vec >= 0]
+        n_pos <- length(pos_v)
+        n_ext <- sum(pos_v >= es_val)
+        pval  <- if (n_pos > 0L) (1 + n_ext) / (1 + n_pos) else 1
+        pos_strict <- perm_vec[perm_vec > 0]
+        denom <- if (length(pos_strict) > 0L) mean(pos_strict) else mean(abs(perm_vec))
+        nes   <- if (is.finite(denom) && denom > 0) es_val / denom else 0
+      } else if (es_val < 0) {
+        neg_v <- perm_vec[perm_vec <= 0]
+        n_neg <- length(neg_v)
+        n_ext <- sum(neg_v <= es_val)
+        pval  <- if (n_neg > 0L) (1 + n_ext) / (1 + n_neg) else 1
+        neg_strict <- perm_vec[perm_vec < 0]
+        denom <- if (length(neg_strict) > 0L) mean(abs(neg_strict)) else mean(abs(perm_vec))
+        nes   <- if (is.finite(denom) && denom > 0) es_val / denom else 0
+      } else {
+        n_ext <- length(perm_vec)
+        pval  <- 1
+        nes   <- 0
+      }
+      list(pval = min(1, pval), nes = nes, n_ext = n_ext)
+    }
+
+    st1 <- eval_null(ob$es, null_es)
+    if (st1$n_ext < 25L && n_perm_max > length(null_es)) {
+      extra_B <- n_perm_max - length(null_es)
+      extra_null <- draw_null_es(ob$ku, ob$kd, extra_B)
+      null_es <- c(null_es, extra_null)
+      null_cache[[pk]] <- null_es
+      st1 <- eval_null(ob$es, null_es)
+    }
+
+    rows_out[[idx_sg]] <- data.frame(
+      pathway      = ob$pathway,
+      pval         = st1$pval,
+      padj         = NA_real_,
+      log2err      = NA_real_,
+      ES           = ob$es,
+      NES          = st1$nes,
+      size         = as.integer(ob$size),
+      n_up_sites   = as.integer(ob$ku),
+      n_down_sites = as.integer(ob$kd),
+      scoring_mode = "bidirectional_ud",
+      leadingEdge  = ob$leading_edge,
+      stringsAsFactors = FALSE
+    )
+  }
+
+  as.data.frame(data.table::rbindlist(rows_out, use.names = TRUE))
+}
+
+run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
+                              min_size        = GSEA_MIN_SIZE,
+                              max_size        = GSEA_MAX_SIZE,
+                              n_perm          = GSEA_NPERM,
+                              bidir_perm_init = GSEA_BIDIR_NPERM_INIT,
+                              bidir_perm_max  = GSEA_BIDIR_NPERM_MAX,
+                              seed            = GSEA_SEED,
+                              eps             = GSEA_EPS) {
+  universe <- names(stats_sorted)
+
+  u_only_sets <- list()
+  d_only_sets <- list()
+  bidir_sets  <- list()
+
+  for (sg in names(sig_list)) {
+    su <- intersect(sig_list[[sg]]$u, universe)
+    sd <- intersect(sig_list[[sg]]$d, universe)
+    m  <- length(su) + length(sd)
+    if (m < min_size || m > max_size) next
+
+    if (length(su) > 0L && length(sd) == 0L) {
+      u_only_sets[[sg]] <- su
+    } else if (length(su) == 0L && length(sd) > 0L) {
+      d_only_sets[[sg]] <- sd
+    } else {
+      bidir_sets[[sg]]  <- list(u = su, d = sd)
+    }
+  }
+
+  res_parts <- list()
+  bpparam_serial <- BiocParallel::SerialParam(RNGseed = as.integer(seed))
+
+  if (length(u_only_sets) > 0L) {
+    set.seed(as.integer(seed))
+    fg_u <- fgsea::fgsea(
+      pathways    = u_only_sets,
+      stats       = stats_sorted,
+      scoreType   = "std",
+      minSize     = min_size,
+      maxSize     = max_size,
+      nPermSimple = n_perm,
+      eps         = eps,
+      BPPARAM     = bpparam_serial
+    )
+    if (!is.null(fg_u) && nrow(fg_u) > 0L) {
+      fg_u <- as.data.frame(fg_u)
+      fg_u$n_up_sites   <- as.integer(fg_u$size)
+      fg_u$n_down_sites <- 0L
+      fg_u$scoring_mode <- "unidirectional_u"
+      fg_u$leadingEdge  <- vapply(
+        fg_u$leadingEdge,
+        function(x) paste(format_ptm_leading_edge(x, "up", label_map), collapse = ";"),
+        character(1)
+      )
+      res_parts[["u"]] <- fg_u
+    }
+  }
+
+  if (length(d_only_sets) > 0L) {
+    set.seed(as.integer(seed) + 1L)
+    fg_d <- fgsea::fgsea(
+      pathways    = d_only_sets,
+      stats       = stats_sorted,
+      scoreType   = "std",
+      minSize     = min_size,
+      maxSize     = max_size,
+      nPermSimple = n_perm,
+      eps         = eps,
+      BPPARAM     = BiocParallel::SerialParam(RNGseed = as.integer(seed) + 1L)
+    )
+    if (!is.null(fg_d) && nrow(fg_d) > 0L) {
+      fg_d <- as.data.frame(fg_d)
+      fg_d$ES           <- -fg_d$ES
+      fg_d$NES          <- -fg_d$NES
+      fg_d$n_up_sites   <- 0L
+      fg_d$n_down_sites <- as.integer(fg_d$size)
+      fg_d$scoring_mode <- "unidirectional_d"
+      fg_d$leadingEdge  <- vapply(
+        fg_d$leadingEdge,
+        function(x) paste(format_ptm_leading_edge(x, "dn", label_map), collapse = ";"),
+        character(1)
+      )
+      res_parts[["d"]] <- fg_d
+    }
+  }
+
+  if (length(bidir_sets) > 0L) {
+    fg_bi <- run_bidirectional_ptmsea(
+      bidir_list   = bidir_sets,
+      stats_sorted = stats_sorted,
+      label_map    = label_map,
+      n_perm_init  = bidir_perm_init,
+      n_perm_max   = bidir_perm_max,
+      seed         = seed
+    )
+    if (!is.null(fg_bi) && nrow(fg_bi) > 0L) {
+      res_parts[["bidir"]] <- fg_bi
+    }
+  }
+
+  if (length(res_parts) == 0L) return(NULL)
+
+  combined <- as.data.frame(data.table::rbindlist(res_parts, use.names = TRUE, fill = TRUE))
+
+  combined$padj <- NA_real_
+  fin_p <- is.finite(combined$pval)
+  if (any(fin_p)) {
+    combined$padj[fin_p] <- stats::p.adjust(combined$pval[fin_p], method = "BH")
+  }
+
+  combined
+}
+
+# ==============================================================================
+# Section 5: Meta-DPS PTM-SEA Worker Function
+# ==============================================================================
+
+run_meta_ptmsea_one <- function(dps_filepath, stratum, subunit,
+                                sig_list, coll_label, label_map) {
+  dps_df <- data.table::fread(dps_filepath, header = TRUE)
+
+  # Exclude predictor-construct phosphosites
+  if ("is_predictor" %in% names(dps_df)) {
+    dps_df <- dps_df[is.na(dps_df$is_predictor) | !as.logical(dps_df$is_predictor), ]
+  }
+
   if (!all(c("phospho_site_id", "meta_Z_score") %in% names(dps_df))) {
-    warning(sprintf("[%s|%s] Missing 'phospho_site_id' or 'meta_Z_score' column. Skip.",
+    warning(sprintf("[%s|%s] Missing 'phospho_site_id' or 'meta_Z_score'. Skip.",
                     stratum, subunit))
     return(NULL)
   }
 
-  ## Remove rows with NA phospho_site_id or NA meta_Z_score
-  dps_df <- dps_df[!is.na(dps_df$phospho_site_id) & !is.na(dps_df$meta_Z_score), ]
+  if ("flanking_15mer" %in% names(dps_df)) {
+    flk <- toupper(trimws(as.character(dps_df$flanking_15mer)))
+  } else {
+    id_parts <- data.table::tstrsplit(as.character(dps_df$phospho_site_id), "|", fixed = TRUE)
+    flk <- if (length(id_parts) >= 4L) toupper(trimws(as.character(id_parts[[4]]))) else rep(NA_character_, nrow(dps_df))
+  }
+  dps_df$flanking_15mer <- flk
 
-  if (nrow(dps_df) < 50) {
-    warning(sprintf("[%s|%s] Only %d phosphosites after filtering. Skip.",
+  dps_df <- dps_df[
+    !is.na(dps_df$flanking_15mer) &
+      nchar(dps_df$flanking_15mer) == 15L &
+      is.finite(dps_df$meta_Z_score),
+  ]
+
+  if (nrow(dps_df) < 50L) {
+    warning(sprintf("[%s|%s] Only %d valid phosphosites (need >= 50). Skip.",
                     stratum, subunit, nrow(dps_df)))
     return(NULL)
   }
 
-  ## Map DPS phosphosite IDs to PTMsigDB gene_site IDs via flanking sequence
-  gene_site_ids <- map_dps_to_ptmsigdb(dps_df$phospho_site_id, lookup)
+  # Outcome-independent deduplication of duplicate 15-mer flanking sequences:
+  # Prefer highest `n_datasets`, then highest `total_samples`, then deterministic `phospho_site_id`.
+  if (anyDuplicated(dps_df$flanking_15mer)) {
+    ord_ds  <- if ("n_datasets" %in% names(dps_df))    -as.numeric(dps_df$n_datasets)    else rep(0, nrow(dps_df))
+    ord_tot <- if ("total_samples" %in% names(dps_df)) -as.numeric(dps_df$total_samples) else rep(0, nrow(dps_df))
+    ord_id  <- as.character(dps_df$phospho_site_id)
+    ord_ds[!is.finite(ord_ds)]   <- Inf
+    ord_tot[!is.finite(ord_tot)] <- Inf
+    dps_df <- dps_df[order(ord_ds, ord_tot, ord_id), ]
+    dps_df <- dps_df[!duplicated(dps_df$flanking_15mer), ]
+  }
 
-  ## Keep only successfully mapped phosphosites
-  mapped_mask <- !is.na(gene_site_ids)
-  if (sum(mapped_mask) < 50) {
-    warning(sprintf("[%s|%s] Too few mapped phosphosites: %d. Skip.",
-                    stratum, subunit, sum(mapped_mask)))
+  stats_sorted <- setNames(as.numeric(dps_df$meta_Z_score), as.character(dps_df$flanking_15mer))
+  stats_sorted <- sort(stats_sorted, decreasing = TRUE)
+
+  if (length(stats_sorted) < 50L) {
+    warning(sprintf("[%s|%s] Too few unique 15-mer phosphosites after dedup: %d. Skip.",
+                    stratum, subunit, length(stats_sorted)))
     return(NULL)
   }
 
-  mapped_ids <- gene_site_ids[mapped_mask]
-  mapped_z   <- dps_df$meta_Z_score[mapped_mask]
+  n_in_ptm <- sum(names(stats_sorted) %in% names(label_map))
+  message(sprintf("    Universe: %d unique 15-mer sites (%d annotated in PTMsigDB, %.1f%%)",
+                  length(stats_sorted), n_in_ptm, 100 * n_in_ptm / length(stats_sorted)))
 
-  ## Build named vector of meta Z-scores (base gene_site IDs)
-  stats_vec <- setNames(mapped_z, mapped_ids)
+  ptm_res <- run_ptmsea_engine(
+    stats_sorted = stats_sorted,
+    sig_list     = sig_list,
+    label_map    = label_map
+  )
 
-  ## Handle duplicates: keep the one with the largest absolute meta_Z_score
-  stats_vec <- stats_vec[order(-abs(stats_vec))]
-  stats_vec <- stats_vec[!duplicated(names(stats_vec))]
+  if (is.null(ptm_res) || nrow(ptm_res) == 0L) return(NULL)
 
-  ## Remove non-finite values
-  stats_vec <- stats_vec[is.finite(stats_vec)]
+  ptm_res$stratum        <- stratum
+  ptm_res$csn_subunit    <- subunit
+  ptm_res$collection     <- coll_label
+  ptm_res$n_ranked_sites <- length(stats_sorted)
+  ptm_res$n_ptmsigdb_hit <- n_in_ptm
 
-  if (length(stats_vec) < 50) {
-    warning(sprintf("[%s|%s] Too few unique mapped phosphosites after dedup: %d. Skip.",
-                    stratum, subunit, length(stats_vec)))
-    return(NULL)
-  }
+  col_order <- c(
+    "stratum", "csn_subunit", "collection",
+    "n_ranked_sites", "n_ptmsigdb_hit",
+    "pathway", "scoring_mode", "n_up_sites", "n_down_sites",
+    "pval", "padj", "log2err", "ES", "NES", "size", "leadingEdge"
+  )
+  col_order <- col_order[col_order %in% names(ptm_res)]
+  ptm_res <- ptm_res[, col_order, drop = FALSE]
+  ptm_res <- ptm_res[order(ptm_res$pval, -abs(ptm_res$NES)), ]
+  rownames(ptm_res) <- NULL
 
-  ## ---- PTM-SEA bi-directional augmentation ----
-  ## Create sign-flipped entries for bi-directional scoring:
-  ##   Original:  "GENE_SITE"   -> Z   (used by 'u'-tagged pathway members)
-  ##   Flipped:   "GENE_SITE;d" -> -Z  (used by 'd'-tagged pathway members)
-  ##
-  ## Logic: when a 'd'-tagged site has negative Z in the data (i.e., it went
-  ## down as expected by the perturbation), the flipped value (-(-Z) = +Z) is
-  ## positive. This makes it rank high, contributing to positive enrichment.
-  ## Conversely, if a 'd'-tagged site went up (unexpected), the flipped value
-  ## is negative, contributing to negative enrichment.
-  flipped_vec <- setNames(-stats_vec, paste0(names(stats_vec), ";d"))
-  augmented_stats <- c(stats_vec, flipped_vec)
-
-  ## Sort descending (required by fgsea)
-  augmented_stats <- sort(augmented_stats, decreasing = TRUE)
-
-  message(sprintf("    Augmented stats: %d base + %d flipped = %d total entries",
-                  length(stats_vec), length(flipped_vec), length(augmented_stats)))
-
-  ## Run fgsea with augmented bi-directional stats
-  set.seed(seed)
-  fgsea_res <- tryCatch({
-    suppressWarnings(fgsea::fgseaMultilevel(
-      pathways = gs_list,
-      stats    = augmented_stats,
-      minSize  = min_size,
-      maxSize  = max_size,
-      eps      = eps
-    ))
-  }, error = function(e) {
-    message(sprintf("    [ERROR] fgsea failed: %s", conditionMessage(e)))
-    NULL
-  })
-
-  if (is.null(fgsea_res) || nrow(fgsea_res) == 0) {
-    return(NULL)
-  }
-
-  ## Annotate leadingEdge with direction labels for interpretability
-  ## Sites ending in ";d" are down-regulated members of the perturbation signature
-  fgsea_res$leadingEdge <- sapply(fgsea_res$leadingEdge, function(x) {
-    labels <- ifelse(grepl(";d$", x),
-                     paste0(sub(";d$", "", x), "(dn)"),
-                     paste0(x, "(up)"))
-    paste(labels, collapse = ";")
-  })
-
-  ## Add metadata columns
-  fgsea_res$stratum         <- stratum
-  fgsea_res$csn_subunit     <- subunit
-  fgsea_res$collection      <- coll_label
-  fgsea_res$n_ranked_sites  <- length(stats_vec)
-  fgsea_res$n_augmented     <- length(augmented_stats)
-
-  ## Reorder columns: metadata first
-  meta_cols <- c("stratum", "csn_subunit", "collection", "n_ranked_sites", "n_augmented")
-  result_cols <- c("pathway", "pval", "padj", "log2err", "ES", "NES", "size", "leadingEdge")
-  col_order <- c(meta_cols, result_cols)
-  col_order <- col_order[col_order %in% names(fgsea_res)]
-  fgsea_res <- fgsea_res[, ..col_order]
-
-  ## Sort by NES (descending) as requested
-  fgsea_res <- fgsea_res[order(-fgsea_res$NES), ]
-
-  return(as.data.frame(fgsea_res))
+  ptm_res
 }
 
-
-# ---- 6. Main loop: run PTM-SEA across all combinations ------------------
+# ==============================================================================
+# Section 6: Run Meta-DPS PTM-SEA Across All Stratum x Predictor Jobs
+# ==============================================================================
 
 message("\n============================================================")
-message("  Running preranked PTM-SEA (bi-directional)")
-message(sprintf("  PTMsigDB collections: %s",
-                paste(names(all_gene_sets), collapse = ", ")))
-message(sprintf("  Phosphosite set size filter: [%d, %d]", GSEA_MIN_SIZE, GSEA_MAX_SIZE))
-message(sprintf("  Permutations: %d | Seed: %d", GSEA_NPERM, GSEA_SEED))
+message("  Running Meta-DPS Preranked PTM-SEA (Unbiased Krug et al. 2019)")
+message(sprintf("  Collections          : %s", paste(names(all_gene_sets), collapse = ", ")))
+message(sprintf("  Signature size range : [%d, %d]", GSEA_MIN_SIZE, GSEA_MAX_SIZE))
+message(sprintf("  fgsea nPermSimple    : %d | eps = %g | Seed = %d", GSEA_NPERM, GSEA_EPS, GSEA_SEED))
+message(sprintf("  Bi-directional perms : %d (stage 1) -> %d (tail refinement)",
+                GSEA_BIDIR_NPERM_INIT, GSEA_BIDIR_NPERM_MAX))
 message("============================================================\n")
 
 all_gsea_results <- list()
-result_counter <- 0L
-
-total_jobs <- nrow(file_info) * length(all_gene_sets)
+total_jobs  <- nrow(file_info) * length(all_gene_sets)
 job_counter <- 0L
 
 for (i in seq_len(nrow(file_info))) {
-
   fi       <- file_info[i, ]
   stratum  <- fi$stratum
   subunit  <- fi$subunit
   dps_file <- fi$filepath
 
   for (coll_label in names(all_gene_sets)) {
-
     job_counter <- job_counter + 1L
-    gs_list <- all_gene_sets[[coll_label]]
+    sig_list <- all_gene_sets[[coll_label]]
 
     message(sprintf("[%d/%d] %s | %s | Collection: %s",
                     job_counter, total_jobs, stratum, subunit, coll_label))
 
     res <- tryCatch(
-      run_ptmsea_one(
+      run_meta_ptmsea_one(
         dps_filepath = dps_file,
         stratum      = stratum,
         subunit      = subunit,
-        gs_list      = gs_list,
+        sig_list     = sig_list,
         coll_label   = coll_label,
-        lookup       = flank_lookup
+        label_map    = flank_to_label
       ),
       error = function(e) {
         message(sprintf("  ERROR: %s", conditionMessage(e)))
@@ -500,134 +739,136 @@ for (i in seq_len(nrow(file_info))) {
       }
     )
 
-    if (!is.null(res) && nrow(res) > 0) {
-
-      result_counter <- result_counter + 1L
-
-      ## Summary
+    if (!is.null(res) && nrow(res) > 0L) {
       n_sig_005 <- sum(res$padj < 0.05, na.rm = TRUE)
       n_sig_025 <- sum(res$padj < 0.25, na.rm = TRUE)
       n_concord <- sum(res$padj < 0.05 & res$NES > 0, na.rm = TRUE)
       n_discord <- sum(res$padj < 0.05 & res$NES < 0, na.rm = TRUE)
-      message(sprintf("  Results: %d signatures tested | FDR < 0.05: %d (%d concordant, %d discordant) | FDR < 0.25: %d",
-                      nrow(res), n_sig_005, n_concord, n_discord, n_sig_025))
+      message(sprintf(
+        "  Results: %d signatures | FDR < 0.05: %d (%d concordant, %d discordant) | FDR < 0.25: %d",
+        nrow(res), n_sig_005, n_concord, n_discord, n_sig_025
+      ))
 
-      ## Save per-subunit per-collection CSV (sorted by NES descending)
       out_dir <- file.path(OUT_ROOT, stratum)
       dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
-      out_file <- file.path(out_dir,
-        paste0(stratum, "_meta_GSEA_", coll_label,
-               "_predictor_", subunit, ".csv"))
+      out_file <- file.path(
+        out_dir,
+        paste0(stratum, "_meta_GSEA_", coll_label, "_predictor_", subunit, ".csv")
+      )
       data.table::fwrite(res, out_file)
-      message(sprintf("  Saved: %s", basename(out_file)))
 
-      ## Accumulate
       key <- paste(stratum, subunit, coll_label, sep = "|")
       all_gsea_results[[key]] <- res
-
     } else {
       message("  No results (skipped or empty)")
     }
   }
 }
 
+# ==============================================================================
+# Section 7: Combined Outputs and Summary Tables
+# ==============================================================================
 
-# ---- 7. Combined and summary outputs ------------------------------------
+if (length(all_gsea_results) > 0L) {
+  grand_combined <- data.table::rbindlist(all_gsea_results, use.names = TRUE, fill = TRUE)
 
-if (length(all_gsea_results) > 0) {
-
-  grand_combined <- do.call(rbind, all_gsea_results)
-  rownames(grand_combined) <- NULL
-
-  ## --- Per-collection combined files within each stratum ---
   strata_present <- unique(grand_combined$stratum)
   colls_present  <- unique(grand_combined$collection)
 
   for (st in strata_present) {
-    st_data <- grand_combined[grand_combined$stratum == st, ]
-    if (nrow(st_data) == 0) next
-
+    st_data <- grand_combined[stratum == st]
+    if (nrow(st_data) == 0L) next
     st_dir <- file.path(OUT_ROOT, st)
     dir.create(st_dir, showWarnings = FALSE, recursive = TRUE)
 
     for (cl in colls_present) {
-      cl_data <- st_data[st_data$collection == cl, ]
-      if (nrow(cl_data) == 0) next
-
-      ## Sort by NES descending
-      cl_data <- cl_data[order(-cl_data$NES), ]
-
-      ## Per-stratum per-collection combined file
-      combined_file <- file.path(st_dir,
-        paste0(st, "_meta_GSEA_", cl, "_all_CSN_subunits.csv"))
-      data.table::fwrite(cl_data, combined_file)
-      message(sprintf("[%s|%s] Combined CSV: %s", st, cl, basename(combined_file)))
+      cl_data <- st_data[collection == cl]
+      if (nrow(cl_data) == 0L) next
+      cl_data <- cl_data[order(pval, -abs(NES))]
+      data.table::fwrite(
+        cl_data,
+        file.path(st_dir, paste0(st, "_meta_GSEA_", cl, "_all_CSN_subunits.csv"))
+      )
     }
 
-    ## Sort by NES descending
-    st_data <- st_data[order(-st_data$NES), ]
-
-    ## Per-stratum all-collections combined file
-    st_all_file <- file.path(st_dir,
-      paste0(st, "_meta_GSEA_all_collections_all_CSN_subunits.csv"))
-    data.table::fwrite(st_data, st_all_file)
-    message(sprintf("[%s] All-collections combined CSV: %s", st, basename(st_all_file)))
+    st_data <- st_data[order(pval, -abs(NES))]
+    data.table::fwrite(
+      st_data,
+      file.path(st_dir, paste0(st, "_meta_GSEA_all_collections_all_CSN_subunits.csv"))
+    )
   }
 
-  ## --- Grand combined file (all strata, all collections) ---
-  ## Sort by NES descending
-  grand_combined <- grand_combined[order(-grand_combined$NES), ]
-
-  grand_file <- file.path(OUT_ROOT,
-    "ALL_strata_meta_GSEA_all_collections_all_CSN_subunits.csv")
+  grand_combined <- grand_combined[order(pval, -abs(NES))]
+  grand_file <- file.path(OUT_ROOT, "ALL_strata_meta_GSEA_all_collections_all_CSN_subunits.csv")
   data.table::fwrite(grand_combined, grand_file)
-  message(sprintf("\nGrand combined CSV: %s", grand_file))
+  message(sprintf("\nGrand combined CSV saved: %s", grand_file))
 
-  ## --- Summary table ---
-  summary_df <- grand_combined %>%
+  safe_top_idx <- function(pv) {
+    if (any(is.finite(pv))) which.min(pv) else NA_integer_
+  }
+
+  summary_df <- as.data.frame(grand_combined) %>%
     dplyr::group_by(stratum, csn_subunit, collection) %>%
     dplyr::summarise(
-      n_ranked_sites       = dplyr::first(n_ranked_sites),
-      n_augmented_entries  = dplyr::first(n_augmented),
-      n_signatures_tested  = dplyr::n(),
-      n_sig_FDR_0.05       = sum(padj < 0.05, na.rm = TRUE),
-      n_sig_FDR_0.10       = sum(padj < 0.10, na.rm = TRUE),
-      n_sig_FDR_0.25       = sum(padj < 0.25, na.rm = TRUE),
-      n_concordant_FDR_0.25 = sum(padj < 0.25 & NES > 0, na.rm = TRUE),
-      n_discordant_FDR_0.25 = sum(padj < 0.25 & NES < 0, na.rm = TRUE),
-      top_signature        = pathway[which.min(pval)],
-      top_signature_NES    = NES[which.min(pval)],
-      top_signature_padj   = padj[which.min(pval)],
+      n_ranked_sites        = dplyr::first(n_ranked_sites),
+      n_ptmsigdb_hit        = dplyr::first(n_ptmsigdb_hit),
+      n_signatures_tested   = dplyr::n(),
+      n_sig_FDR_0.05        = sum(padj < 0.05, na.rm = TRUE),
+      n_sig_FDR_0.10        = sum(padj < 0.10, na.rm = TRUE),
+      n_sig_FDR_0.25        = sum(padj < 0.25, na.rm = TRUE),
+      n_concordant_FDR_0.05 = sum(padj < 0.05 & NES > 0, na.rm = TRUE),
+      n_discordant_FDR_0.05 = sum(padj < 0.05 & NES < 0, na.rm = TRUE),
+      top_signature         = { idx <- safe_top_idx(pval); if (is.na(idx)) NA_character_ else pathway[idx] },
+      top_signature_NES     = { idx <- safe_top_idx(pval); if (is.na(idx)) NA_real_ else NES[idx] },
+      top_signature_padj    = { idx <- safe_top_idx(pval); if (is.na(idx)) NA_real_ else padj[idx] },
       .groups = "drop"
     )
 
-  summary_file <- file.path(OUT_ROOT,
-    "ALL_strata_meta_GSEA_summary.csv")
+  summary_file <- file.path(OUT_ROOT, "ALL_strata_meta_GSEA_summary.csv")
   data.table::fwrite(summary_df, summary_file)
-  message(sprintf("Summary CSV: %s", summary_file))
+  message(sprintf("Summary CSV saved: %s", summary_file))
 
-  ## Per-stratum summary files
   for (st in strata_present) {
-    st_summary <- summary_df[summary_df$stratum == st, ]
-    if (nrow(st_summary) == 0) next
-    st_dir <- file.path(OUT_ROOT, st)
-    st_summary_file <- file.path(st_dir,
-      paste0(st, "_meta_GSEA_summary.csv"))
-    data.table::fwrite(st_summary, st_summary_file)
-    message(sprintf("[%s] Summary CSV: %s", st, basename(st_summary_file)))
+    st_summary <- summary_df[summary_df$stratum == st, , drop = FALSE]
+    if (nrow(st_summary) == 0L) next
+    data.table::fwrite(
+      st_summary,
+      file.path(OUT_ROOT, st, paste0(st, "_meta_GSEA_summary.csv"))
+    )
   }
 
-  ## Print summary table to console
-  message("\n========== Meta PTM-SEA Summary ==========")
+  message("\n========== Meta-DPS PTM-SEA Summary ==========")
   print(as.data.frame(summary_df), row.names = FALSE)
-
 } else {
-  message("\nNo Meta PTM-SEA results were generated.")
+  message("\nNo Meta-DPS PTM-SEA results were generated.")
 }
 
+# ==============================================================================
+# Section 8: Reproducibility Record
+# ==============================================================================
+
+session_file <- file.path(OUT_ROOT, "sessionInfo.txt")
+writeLines(
+  c(
+    paste("Run date:", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")),
+    paste("Project root:", BASE_DIR),
+    paste("Meta-DPS input root:", DPS_META_ROOT),
+    paste("PTMsigDB file:", PTMSIGDB_FILE),
+    paste("Output directory:", OUT_ROOT),
+    sprintf(
+      "Parameters: minSize=%d | maxSize=%d | nPermSimple=%d | bidirInit=%d | bidirMax=%d | eps=%g | seed=%d",
+      GSEA_MIN_SIZE, GSEA_MAX_SIZE, GSEA_NPERM,
+      GSEA_BIDIR_NPERM_INIT, GSEA_BIDIR_NPERM_MAX, GSEA_EPS, GSEA_SEED
+    ),
+    "",
+    utils::capture.output(utils::sessionInfo())
+  ),
+  session_file
+)
+message(sprintf("Reproducibility log saved: %s", session_file))
 
 message("\n============================================================")
-message("  All Meta PTM-SEA analyses completed!")
+message("  All Meta-DPS PTM-SEA analyses completed!")
 message(sprintf("  Output directory: %s", OUT_ROOT))
 message("============================================================\n")
