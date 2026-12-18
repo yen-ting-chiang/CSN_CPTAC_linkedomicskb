@@ -1,31 +1,9 @@
 ################################################################################
-# CSN Subunits Phosphoprotein Abundance Gene-Level GSEA Pan-Cancer Meta-Analysis
-# (Liptak-Stouffer)
+# CSN Subunits Phosphoprotein Gene-Level GSEA Meta-Analysis (Liptak-Stouffer)
 #
-# Description:
-#   Combine per-cohort gene-level phosphoproteome GSEA results (from
-#   CSN_subunits_phosphoprotein_abundance_gene_level_GSEA.R) across CPTAC
-#   cohorts for each TP53 stratum, CSN predictor, and MSigDB collection using
-#   the sample-size-weighted Liptak-Stouffer Z-score method with
-#   Benjamini-Hochberg FDR adjustment.
-#
-# Methodological Specifications:
-#   1. Signed Z-score transformation:
-#      For each pathway in cohort k:
-#        z_k = sign(NES_k) * qnorm(pval_k / 2, lower.tail = FALSE),
-#      with pval_k floored at .Machine$double.xmin to prevent infinite Z-scores.
-#   2. Sample-size weighting (Willer et al., 2010, Bioinformatics):
-#      Uses sqrt(n_samples) weights propagated from limma_DPS.R ->
-#      gene_level_GSEA.R (falling back to unweighted w = 1 only if `n_samples`
-#      is absent/NA, and explicitly recording `weight_method`).
-#   3. Inclusion threshold & FDR control:
-#      Requires presence in at least MIN_DATASETS >= 3 cohorts per pathway.
-#      Benjamini-Hochberg FDR (`meta_BH_FDR`) is computed across all tested
-#      pathways within each (stratum, predictor, collection).
-#
-# References:
-#   - Willer CJ, Li Y, Abecasis GR (2010) Bioinformatics 26(17):2190-2191.
-#   - Benjamini Y, Hochberg Y (1995) J R Stat Soc Ser B 57:289-300.
+# Input : Per-cohort gene-level GSEA outputs from CSN_subunits_phosphoprotein_abundance_gene_level_GSEA.R.
+# Method: Sample-size-weighted Liptak-Stouffer Z meta-analysis (effective N for TP53_interaction) with BH FDR, Q, I^2, and LOO diagnostics.
+# Output: Per-stratum/predictor meta-GSEA CSV tables and pan-cancer summary.
 ################################################################################
 
 # ==============================================================================
@@ -151,10 +129,16 @@ if (length(missing_cols) > 0L) {
 }
 
 has_n_samples <- ("n_samples" %in% names(full_dt)) && any(is.finite(full_dt$n_samples) & full_dt$n_samples > 0)
+has_n_eff     <- ("n_samples_eff" %in% names(full_dt)) && any(is.finite(full_dt$n_samples_eff) & full_dt$n_samples_eff > 0)
 message(sprintf(
   "Weighting mode: %s",
-  if (has_n_samples) "Sample-size-weighted Liptak-Stouffer (w = sqrt(n_samples))"
-  else "Unweighted Stouffer (w = 1; 'n_samples' column unavailable)"
+  if (has_n_samples && has_n_eff) {
+    "Liptak-Stouffer (w = sqrt(n_samples) single-arm; w = sqrt(n_samples_eff) TP53_interaction)"
+  } else if (has_n_samples) {
+    "Sample-size-weighted Liptak-Stouffer (w = sqrt(n_samples); 'n_samples_eff' absent)"
+  } else {
+    "Unweighted Stouffer (w = 1; 'n_samples' column unavailable)"
+  }
 ))
 
 full_dt <- full_dt[is.finite(pval) & is.finite(NES)]
@@ -167,7 +151,7 @@ full_dt[pval > 1,     pval := 1]
 # Section 3: Liptak-Stouffer GSEA Meta-Analysis Function
 # ==============================================================================
 
-run_stouffer_meta_gsea <- function(df) {
+run_stouffer_meta_gsea <- function(df, stratum = "") {
   if (anyDuplicated(df$dataset)) {
     df <- df[!duplicated(df$dataset)]
   }
@@ -175,23 +159,97 @@ run_stouffer_meta_gsea <- function(df) {
 
   z_scores <- sign(df$NES) * stats::qnorm(df$pval / 2, lower.tail = FALSE)
 
-  use_weighted <- ("n_samples" %in% names(df)) &&
+  has_n_tot <- ("n_samples" %in% names(df)) &&
     all(is.finite(df$n_samples) & df$n_samples > 0)
+  total_n <- if (has_n_tot) as.integer(sum(df$n_samples)) else NA_integer_
 
-  if (use_weighted) {
-    w          <- sqrt(df$n_samples)
-    total_n    <- as.integer(sum(df$n_samples))
-    w_mean_nes <- sum(df$n_samples * df$NES) / sum(df$n_samples)
-    w_method   <- "sqrt_n"
-  } else {
-    w          <- rep(1, nrow(df))
-    total_n    <- NA_integer_
-    w_mean_nes <- mean(df$NES)
-    w_method   <- "unweighted"
+  # Sample-size weights: sqrt(n_samples_eff) for interaction, sqrt(n_samples) otherwise
+  n_wt_vec <- NULL
+  w_method <- "unweighted"
+  if (identical(stratum, "TP53_interaction")) {
+    has_eff <- ("n_samples_eff" %in% names(df)) &&
+      all(is.finite(df$n_samples_eff) & df$n_samples_eff > 0)
+    has_arms <- all(c("n_samples_MUT", "n_samples_WT") %in% names(df)) &&
+      all(is.finite(df$n_samples_MUT) & df$n_samples_MUT > 0 &
+          is.finite(df$n_samples_WT)  & df$n_samples_WT  > 0)
+    if (has_eff) {
+      n_wt_vec <- as.numeric(df$n_samples_eff)
+      w_method <- "sqrt_n_eff"
+    } else if (has_arms) {
+      n_mut_v  <- as.numeric(df$n_samples_MUT)
+      n_wt_v   <- as.numeric(df$n_samples_WT)
+      n_wt_vec <- 4 * n_mut_v * n_wt_v / (n_mut_v + n_wt_v)
+      w_method <- "sqrt_n_eff"
+    } else if (has_n_tot) {
+      n_wt_vec <- as.numeric(df$n_samples)
+      w_method <- "sqrt_n_fallback"
+    }
+  } else if (has_n_tot) {
+    n_wt_vec <- as.numeric(df$n_samples)
+    w_method <- "sqrt_n"
   }
 
-  z_meta <- sum(w * z_scores) / sqrt(sum(w^2))
+  if (!is.null(n_wt_vec)) {
+    w           <- sqrt(n_wt_vec)
+    total_eff_n <- round(sum(n_wt_vec), 2)
+    w_mean_nes  <- sum(n_wt_vec * df$NES) / sum(n_wt_vec)
+  } else {
+    w           <- rep(1, nrow(df))
+    total_eff_n <- NA_real_
+    w_mean_nes  <- mean(df$NES)
+  }
+
+  w_norm <- sqrt(sum(w^2))
+  w_unit <- w / w_norm
+  z_meta <- sum(w_unit * z_scores)
   p_meta <- 2 * stats::pnorm(abs(z_meta), lower.tail = FALSE)
+
+  n_ds   <- as.integer(nrow(df))
+  n_up   <- as.integer(sum(df$NES > 0))
+  n_down <- as.integer(sum(df$NES < 0))
+
+  # Cochran's Q and Higgins' I^2 on weighted Stouffer Z-scores
+  if (n_ds > 1L) {
+    cochran_Q    <- sum((z_scores - w_unit * z_meta)^2)
+    cochran_Q_df <- as.integer(n_ds - 1L)
+    cochran_Q_p  <- stats::pchisq(cochran_Q, df = cochran_Q_df, lower.tail = FALSE)
+    i2_pct       <- if (cochran_Q > 0) max(0, (cochran_Q - cochran_Q_df) / cochran_Q) * 100 else 0
+  } else {
+    cochran_Q    <- NA_real_
+    cochran_Q_df <- 0L
+    cochran_Q_p  <- NA_real_
+    i2_pct       <- NA_real_
+  }
+
+  # Leave-one-out (LOO) sensitivity diagnostics
+  if (n_ds > 1L) {
+    sum_wz    <- sum(w * z_scores)
+    sum_w2    <- sum(w^2)
+    denom_loo <- sqrt(pmax(sum_w2 - w^2, 0))
+    z_loo_vec <- ifelse(denom_loo > 0, (sum_wz - w * z_scores) / denom_loo, NA_real_)
+    if (z_meta > 0) {
+      idx_loo  <- which.min(z_loo_vec)
+      z_loo    <- z_loo_vec[idx_loo]
+      p_loo    <- min(1, 2 * stats::pnorm(z_loo, lower.tail = FALSE))
+      loo_cons <- all(z_loo_vec > 0)
+    } else if (z_meta < 0) {
+      idx_loo  <- which.max(z_loo_vec)
+      z_loo    <- z_loo_vec[idx_loo]
+      p_loo    <- min(1, 2 * stats::pnorm(-z_loo, lower.tail = FALSE))
+      loo_cons <- all(z_loo_vec < 0)
+    } else {
+      idx_loo  <- which.min(abs(z_loo_vec))
+      z_loo    <- z_loo_vec[idx_loo]
+      p_loo    <- 1
+      loo_cons <- NA
+    }
+    loo_driver <- as.character(df$dataset[idx_loo])
+  } else {
+    z_loo      <- NA_real_
+    p_loo      <- NA_real_
+    loo_cons   <- NA
+    loo_driver <- NA_character_
+  }
 
   up_idx   <- which(df$NES > 0 & df$pval < 0.05)
   down_idx <- which(df$NES < 0 & df$pval < 0.05)
@@ -204,11 +262,23 @@ run_stouffer_meta_gsea <- function(df) {
     meta_Z_score          = z_meta,
     meta_p_value          = p_meta,
     mean_NES              = mean(df$NES),
+    median_NES            = stats::median(df$NES),
     weighted_mean_NES     = w_mean_nes,
-    sd_NES                = if (nrow(df) > 1L) stats::sd(df$NES) else NA_real_,
+    sd_NES                = if (n_ds > 1L) stats::sd(df$NES) else NA_real_,
+    cochran_Q             = cochran_Q,
+    cochran_Q_df          = cochran_Q_df,
+    cochran_Q_p           = cochran_Q_p,
+    I2_pct                = i2_pct,
+    z_LOO                 = z_loo,
+    p_LOO                 = p_loo,
+    loo_sign_consistent   = loo_cons,
+    loo_driver_dataset    = loo_driver,
     mean_size             = round(mean(df$size)),
-    n_datasets            = as.integer(nrow(df)),
+    n_datasets            = n_ds,
+    n_up_datasets         = n_up,
+    n_down_datasets       = n_down,
     total_samples         = total_n,
+    total_eff_samples     = total_eff_n,
     weight_method         = w_method,
     datasets              = paste(df$dataset, collapse = "|"),
     n_up_sig_datasets     = as.integer(length(up_idx)),
@@ -235,6 +305,16 @@ for (strat in strata) {
   strat_out_dir <- file.path(OUT_ROOT, strat)
   dir.create(strat_out_dir, recursive = TRUE, showWarnings = FALSE)
 
+  if (identical(strat, "TP53_interaction") &&
+      !("n_samples_eff" %in% names(strat_dt)) &&
+      !all(c("n_samples_MUT", "n_samples_WT") %in% names(strat_dt))) {
+    warning(
+      "TP53_interaction input lacks 'n_samples_eff' (and per-arm counts); ",
+      "falling back to total n_samples. Re-run upstream gene-level GSEA script for exact N_eff weighting.",
+      call. = FALSE
+    )
+  }
+
   for (pred in predictors) {
     for (coll in collections) {
       message(sprintf("Processing Stratum: %s | Predictor: %s | Collection: %s",
@@ -245,7 +325,7 @@ for (strat in strata) {
 
       pred_coll_dt <- unique(pred_coll_dt, by = c("pathway", "dataset"))
 
-      meta_res <- pred_coll_dt[, run_stouffer_meta_gsea(.SD), by = .(pathway)]
+      meta_res <- pred_coll_dt[, run_stouffer_meta_gsea(.SD, stratum = strat), by = .(pathway)]
       meta_res <- meta_res[n_datasets >= MIN_DATASETS]
 
       if (nrow(meta_res) == 0L) {
@@ -267,13 +347,17 @@ for (strat in strata) {
 
       fixed_cols <- c(
         "pathway",
+        "n_up_datasets", "n_down_datasets",
         "n_up_sig_datasets", "up_sig_datasets",
         "n_down_sig_datasets", "down_sig_datasets",
         "n_up_fdr05_datasets", "n_down_fdr05_datasets",
         "stratum", "collection", "csn_subunit",
         "meta_p_value", "meta_BH_FDR", "meta_Z_score",
-        "mean_NES", "weighted_mean_NES", "sd_NES", "mean_size",
-        "n_datasets", "total_samples", "weight_method", "datasets"
+        "mean_NES", "median_NES", "weighted_mean_NES", "sd_NES",
+        "cochran_Q", "cochran_Q_df", "cochran_Q_p", "I2_pct",
+        "z_LOO", "p_LOO", "loo_sign_consistent", "loo_driver_dataset",
+        "mean_size", "n_datasets", "total_samples", "total_eff_samples",
+        "weight_method", "datasets"
       )
       other_cols <- sort(setdiff(names(meta_res), fixed_cols))
       data.table::setcolorder(meta_res, c(fixed_cols, other_cols))
@@ -299,7 +383,7 @@ for (strat in strata) {
         n_sig_FDR_0.25   = n_sig_025,
         n_up_FDR_0.05    = sum(meta_res$meta_BH_FDR < 0.05 & meta_res$meta_Z_score > 0, na.rm = TRUE),
         n_down_FDR_0.05  = sum(meta_res$meta_BH_FDR < 0.05 & meta_res$meta_Z_score < 0, na.rm = TRUE),
-        weight_method    = meta_res$weight_method[1],
+        weight_method    = paste(unique(meta_res$weight_method), collapse = "|"),
         stringsAsFactors = FALSE
       )
     }

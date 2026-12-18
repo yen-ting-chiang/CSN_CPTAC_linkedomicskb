@@ -1,70 +1,9 @@
 ################################################################################
-# CSN Subunits Protein Abundance Differential Expression Pipeline (limma)
+# CSN Subunits Protein Abundance Differential Expression (limma-trend)
 #
-# Description:
-#   Genome-wide linear regression of tumor protein abundance against each
-#   COP9 signalosome (CSN) subunit, a composite holocomplex activity score
-#   (CSN_SCORE), and CSN_SCORE-adjusted subunit predictors (resid_*) across
-#   10 CPTAC pan-cancer cohorts from LinkedOmicsKB, stratified by TP53 somatic
-#   mutation status.
-#
-# Methodological Specifications:
-#   1. Proteomics input:
-#      LinkedOmicsKB gene-level log2 reference-intensity-normalized tumor
-#      protein abundance (*_proteomics_gene_abundance_log2_reference_intensity_
-#      normalized_Tumor.txt). Missing protein abundances are NEVER imputed;
-#      proteins with excessive missingness are filtered out and limma handles
-#      remaining NAs internally via per-gene complete-case linear models.
-#   2. Linear modeling & empirical Bayes moderation:
-#      Continuous-predictor linear models fitted via limma::lmFit() followed by
-#      empirical Bayes moderation with intensity-dependent variance trend and
-#      hyperparameter outlier robustness: limma::eBayes(fit, trend = TRUE,
-#      robust = TRUE) (Ritchie et al., 2015, NAR; Phipson et al., 2016,
-#      Ann Appl Stat).
-#   3. Predictors:
-#      - Individual CSN subunits (GPS1, COPS2-COPS8, COPS9): continuous log2
-#        protein abundance (effect size logFC = per 1 log2-abundance unit).
-#      - CSN_SCORE: PC1 of cross-sample z-scored CSN subunits (with mutually
-#        exclusive paralogs COPS7A and COPS7B averaged into COPS7* prior to
-#        PCA; sparse subunits with < 30% or < 10 valid values are excluded from
-#        PCA construction; PC1 sign aligned to mean subunit z-score).
-#      - resid_<SUBUNIT>: individual subunit abundance adjusted for CSN_SCORE
-#        to isolate subunit-specific effects beyond shared holocomplex levels.
-#      - Self-predictor rows are excluded BEFORE lmFit()/eBayes()/topTable()
-#        so zero-residual self-regressions do not perturb empirical Bayes
-#        priors or BH FDR adjustment. For CSN_SCORE and resid_* models, all
-#        CSN subunit genes are flagged with is_predictor = TRUE because they
-#        contribute to the CSN_SCORE predictor/covariate construct.
-#   4. Covariates & missing covariate handling:
-#      Adjusted for Sex, Age, and Tumor Purity (WES_purity). Consistent with
-#      companion project pipelines, missing covariates within each cohort and
-#      stratum are imputed prior to model fitting (Sex: mode; Age: median;
-#      WES_purity: median) and audited in per-stratum and combined logs.
-#      Constant or all-NA covariates (e.g., Sex in single-sex BRCA, OV, UCEC)
-#      are dropped automatically.
-#   5. TP53 stratification & interaction modeling:
-#      Consumes <CANCER>_TP53_classification.csv from
-#      classify_TP53_mutation_for_linkedomicskb.R. Cohorts with < 10 samples
-#      in TP53_MUT or TP53_WT (CCRCC, LSCC, OV) are analyzed in TP53_all only.
-#      In TP53_interaction (union of MUT and WT):
-#      - Base formula: ~ csn_abundance * TP53_status + covariates (WT reference).
-#      - resid_* formula: ~ csn_abundance * TP53_status +
-#        csn_score_cov * TP53_status + covariates, including the
-#        csn_score_cov:TP53_status interaction to prevent omitted-interaction
-#        confounding (Keller, 2014, Biol Psychiatry).
-#      - Both predictor-level (>= 10 valid samples per TP53 arm) and
-#        gene-level (>= max(5, ceiling(0.3 * n_arm)) valid observations per
-#        TP53 arm) filters are enforced prior to fitting.
-#   6. Multiple testing & gene-specific sample counts:
-#      Benjamini-Hochberg (BH) FDR is computed strictly across estimable
-#      non-predictor proteins (`!is_predictor`) per (dataset, stratum,
-#      predictor); predictor-construct CSN subunits (`is_predictor == TRUE` in
-#      CSN_SCORE and resid_* models) retain their logFC, t_statistic, and
-#      p_value while receiving BH_FDR = NA so they do not perturb target-gene
-#      FDR ranking. Output records both exact per-gene non-missing sample count
-#      (`n_samples`) for downstream gene-level meta-analysis weighting and
-#      predictor-level cohort size (`n_samples_total`) for pathway-level GSEA
-#      meta-analysis weighting.
+# Input : CPTAC tumor proteomics, clinical metadata, and TP53 status across 10 cohorts.
+# Method: Covariate-adjusted limma-trend models for CSN_SCORE, individual subunits, and resid_* across TP53 strata.
+# Output: Per-cohort DEG CSV tables, PCA/VIF diagnostics, and summary tables.
 ################################################################################
 
 # ==============================================================================
@@ -94,8 +33,7 @@ if (length(missing_cran) > 0 || length(missing_bioc) > 0) {
   stop(msg, call. = FALSE)
 }
 
-# Load Bioconductor annotation packages BEFORE dplyr so tidyverse verbs
-# (select, filter, rename, first) remain unmasked.
+# Load Bioconductor annotation packages before dplyr to avoid verb masking
 suppressPackageStartupMessages({
   library(AnnotationDbi)
   library(org.Hs.eg.db)
@@ -182,19 +120,16 @@ CANONICAL_CSN_ENSEMBL <- c(
 # TP53 stratification strata
 TP53_STRATA <- c("TP53_all", "TP53_MUT", "TP53_WT", "TP53_interaction")
 
-# Cohorts excluded from TP53 stratification (< 10 samples in MUT or WT):
-#   CCRCC: 5 TP53_MUT / 98 TP53_WT
-#   LSCC:  103 TP53_MUT / 5 TP53_WT
-#   OV:    77 TP53_MUT / 5 TP53_WT
+# Cohorts excluded from TP53 stratification (< 10 MUT or WT samples)
 DS_SKIP_TP53_STRATIFICATION <- c("CCRCC", "LSCC", "OV")
 
 # Filtering and modeling thresholds
 MIN_SAMPLES_PER_PREDICTOR <- 10L  # minimum valid samples for a predictor
-MIN_SAMPLES_PER_ARM       <- 10L  # minimum valid samples per TP53 arm in interaction
+MIN_SAMPLES_PER_ARM       <- 10L  # min samples per TP53 arm
 MIN_SAMPLES_PER_GENE      <- 10L  # minimum non-NA observations per protein
-MIN_NONMISSING_PROP       <- 0.30 # minimum non-NA proportion per protein / PCA subunit
-MIN_GENE_SAMPLES_PER_ARM  <- 5L   # minimum non-NA observations per TP53 arm in interaction
-MIN_CSN_MEMBERS_FOR_PCA   <- 5L   # minimum non-missing CSN subunits per sample for CSN_SCORE
+MIN_NONMISSING_PROP       <- 0.30 # min non-NA proportion
+MIN_GENE_SAMPLES_PER_ARM  <- 5L   # min non-NA per TP53 arm
+MIN_CSN_MEMBERS_FOR_PCA   <- 5L   # min CSN subunits for PCA
 
 # Validate required input files upfront
 prot_paths <- setNames(
@@ -241,10 +176,16 @@ message("[Mapping] Building comprehensive Ensembl gene ID to HGNC symbol mapping
 all_ensembl_map <- suppressMessages(AnnotationDbi::select(
   org.Hs.eg.db,
   keys    = AnnotationDbi::keys(org.Hs.eg.db, keytype = "ENSEMBL"),
-  columns = c("ENSEMBL", "SYMBOL"),
+  columns = c("ENSEMBL", "SYMBOL", "GENETYPE"),
   keytype = "ENSEMBL"
 ))
 all_ensembl_map <- all_ensembl_map[!is.na(all_ensembl_map$SYMBOL), ]
+
+# For 1:many Ensembl-to-Symbol mappings, prefer canonical protein-coding symbols
+is_pc_row      <- !is.na(all_ensembl_map$GENETYPE) & (all_ensembl_map$GENETYPE == "protein-coding")
+is_loc_row     <- grepl("^LOC[0-9]+$", all_ensembl_map$SYMBOL)
+is_readthrough <- grepl("-", all_ensembl_map$SYMBOL, fixed = TRUE)
+all_ensembl_map <- all_ensembl_map[order(!is_pc_row, is_loc_row, is_readthrough, all_ensembl_map$SYMBOL), ]
 all_ensembl_map <- all_ensembl_map[!duplicated(all_ensembl_map$ENSEMBL), ]
 
 ensembl_to_symbol <- setNames(all_ensembl_map$SYMBOL, all_ensembl_map$ENSEMBL)
@@ -284,11 +225,11 @@ message(sprintf("[Mapping] Verified %d / %d CSN subunits against canonical GRCh3
 # Section 3: Helper Functions
 # ==============================================================================
 
-#' Impute missing clinical/histological covariates (Sex: mode; Age & Purity: median)
+#' Impute missing covariates (Sex: mode; Age & Purity: median)
 impute_covariates <- function(cov_df) {
   log_entries <- list()
 
-  # Sex: numeric binary (Female = 0, Male = 1); impute with mode preserving numeric type
+  # Sex: numeric binary (Female = 0, Male = 1)
   if ("sex" %in% names(cov_df)) {
     n_miss  <- sum(is.na(cov_df$sex))
     n_total <- nrow(cov_df)
@@ -378,15 +319,6 @@ get_tp53_sample_lists <- function(ds_id, tp53_dir = TP53_DIR) {
 }
 
 #' Compute CSN_SCORE (PCA PC1 of z-scored CSN subunits with COPS7A/7B combined)
-#'
-#' Subunits with insufficient finite observations (< max(min_samples_subunit,
-#' ceiling(n_samples * min_prop_subunit))) are excluded BEFORE PCA so that
-#' severely sparse or all-NA subunits (e.g., COPS9 in PDAC/COAD) never trigger
-#' NaN values or inconsistent fallback algorithms.
-#'
-#' Returns a list with:
-#'   score       : named numeric vector of CSN_SCORE aligned to colnames(mat0)
-#'   diagnostics : data.frame summarizing PCA variance explained and loadings
 build_csn_score <- function(mat0,
                             subunits            = CSN_SUBUNITS,
                             combine_7AB         = TRUE,
@@ -408,6 +340,7 @@ build_csn_score <- function(mat0,
     n_pca_features         = 0L,
     pc1_var_explained_pct  = NA_real_,
     pc2_var_explained_pct  = NA_real_,
+    pc1_raw_sd             = NA_real_,
     pc1_loadings           = NA_character_,
     stringsAsFactors       = FALSE
   )
@@ -445,7 +378,7 @@ build_csn_score <- function(mat0,
     return(list(score = s_na, diagnostics = empty_diag))
   }
 
-  # Cross-sample z-score on keep_sam (remaining sporadic NAs imputed to mean z = 0)
+  # Cross-sample z-score (impute sporadic NAs to 0)
   sub_mat_sam <- sub_mat[used_sub, keep_sam, drop = FALSE]
   get_z <- function(v) {
     mu  <- mean(v[is.finite(v)])
@@ -459,10 +392,14 @@ build_csn_score <- function(mat0,
   rownames(X) <- used_sub
   colnames(X) <- keep_sam
 
-  # Combine mutually exclusive paralogs COPS7A and COPS7B into COPS7*
+  # Combine COPS7A and COPS7B into standardized COPS7* for PCA
   if (combine_7AB && all(c("COPS7A", "COPS7B") %in% rownames(X))) {
-    Z7 <- colMeans(X[c("COPS7A", "COPS7B"), , drop = FALSE], na.rm = TRUE)
-    X  <- rbind(
+    Z7  <- colMeans(X[c("COPS7A", "COPS7B"), , drop = FALSE], na.rm = TRUE)
+    sd7 <- stats::sd(Z7, na.rm = TRUE)
+    if (is.finite(sd7) && sd7 > 0) {
+      Z7 <- (Z7 - mean(Z7, na.rm = TRUE)) / sd7
+    }
+    X <- rbind(
       X[setdiff(rownames(X), c("COPS7A", "COPS7B")), , drop = FALSE],
       "COPS7*" = Z7
     )
@@ -487,6 +424,12 @@ build_csn_score <- function(mat0,
     loadings <- -loadings
   }
 
+  # Standardize CSN_SCORE to mean 0, SD 1 across cohort
+  sc_raw_sd <- stats::sd(sc, na.rm = TRUE)
+  if (is.finite(sc_raw_sd) && sc_raw_sd > 0) {
+    sc <- (sc - mean(sc, na.rm = TRUE)) / sc_raw_sd
+  }
+
   s_out <- s_na
   s_out[keep_sam] <- as.numeric(sc)
 
@@ -506,11 +449,38 @@ build_csn_score <- function(mat0,
     n_pca_features         = nrow(X),
     pc1_var_explained_pct  = pc1_pct,
     pc2_var_explained_pct  = pc2_pct,
+    pc1_raw_sd             = round(sc_raw_sd, 4),
     pc1_loadings           = load_str,
     stringsAsFactors       = FALSE
   )
 
   list(score = s_out, diagnostics = diag_df)
+}
+
+#' Compute VIF for target coefficient (mean-centering continuous predictors)
+compute_target_vif <- function(design_df, form_str, coef_name, center_continuous = TRUE) {
+  df_use <- design_df
+  if (isTRUE(center_continuous)) {
+    for (col_nm in intersect(c("csn_abundance", "csn_score_cov"), names(df_use))) {
+      v <- df_use[[col_nm]]
+      if (is.numeric(v) && all(is.finite(v))) {
+        df_use[[col_nm]] <- v - mean(v)
+      }
+    }
+  }
+  dm <- tryCatch(stats::model.matrix(stats::as.formula(form_str), data = df_use),
+                 error = function(e) NULL)
+  if (is.null(dm) || !(coef_name %in% colnames(dm))) return(NA_real_)
+  non_int <- setdiff(colnames(dm), "(Intercept)")
+  if (length(non_int) < 2L || !(coef_name %in% non_int)) return(1.0)
+  y_col <- dm[, coef_name]
+  X_oth <- dm[, setdiff(colnames(dm), coef_name), drop = FALSE]
+  sst   <- sum((y_col - mean(y_col))^2)
+  if (!is.finite(sst) || sst <= 0) return(Inf)
+  fit_v <- stats::lm.fit(x = X_oth, y = y_col)
+  r2    <- 1 - sum(fit_v$residuals^2) / sst
+  if (!is.finite(r2) || r2 >= 1) return(Inf)
+  1 / (1 - max(0, r2))
 }
 
 # ==============================================================================
@@ -568,6 +538,9 @@ run_limma_deg_one_dataset <- function(
   storage.mode(expr_mat) <- "double"
   expr_mat[!is.finite(expr_mat)] <- NA_real_
 
+  # Retain full-cohort matrix for fixed per-cohort CSN_SCORE PCA
+  expr_mat_full <- expr_mat
+
   # --- 4b. Subset samples by TP53 stratum -----------------------------------
 
   if (!is.null(sample_subset)) {
@@ -614,9 +587,9 @@ run_limma_deg_one_dataset <- function(
                   ds_id, stratum, length(present_sub), length(subunits),
                   paste(present_sub, collapse = ", ")))
 
-  mat0_csn <- expr_mat[unlist(csn_row_map), , drop = FALSE]
-  rownames(mat0_csn) <- present_sub
-  storage.mode(mat0_csn) <- "double"
+  mat0_csn_full <- expr_mat_full[unlist(csn_row_map), , drop = FALSE]
+  rownames(mat0_csn_full) <- present_sub
+  storage.mode(mat0_csn_full) <- "double"
 
   # --- 4d. Read and impute clinical/histological covariates -----------------
 
@@ -702,10 +675,9 @@ run_limma_deg_one_dataset <- function(
                   ds_id, stratum,
                   if (ncol(cov_use) > 0L) paste(names(cov_use), collapse = ", ") else "(none)"))
 
-  # --- 4e. Build predictor list: subunits + CSN_SCORE + resid_* -------------
-
-  csn_res       <- build_csn_score(
-    mat0                = mat0_csn,
+  # --- 4e. Build predictors: subunits, CSN_SCORE, resid_* -------------------
+  csn_res <- build_csn_score(
+    mat0                = mat0_csn_full,
     subunits            = present_sub,
     combine_7AB         = TRUE,
     min_members         = MIN_CSN_MEMBERS_FOR_PCA,
@@ -713,15 +685,22 @@ run_limma_deg_one_dataset <- function(
     min_samples_subunit = min_n_gene,
     min_prop_subunit    = min_prop
   )
-  csn_score_vec <- csn_res$score
-  csn_diag_df   <- cbind(
-    data.frame(dataset = ds_id, stratum = stratum, stringsAsFactors = FALSE),
+  csn_score_vec <- csn_res$score[all_sample_ids]
+  names(csn_score_vec) <- all_sample_ids
+  csn_score_valid <- sum(is.finite(csn_score_vec))
+  csn_diag_df <- cbind(
+    data.frame(
+      dataset                    = ds_id,
+      stratum                    = stratum,
+      score_basis                = "full_cohort_PCA_unitSD",
+      n_samples_scored_in_stratum = as.integer(csn_score_valid),
+      stringsAsFactors           = FALSE
+    ),
     csn_res$diagnostics
   )
 
-  csn_score_valid <- sum(is.finite(csn_score_vec))
   message(sprintf(
-    "[%s|%s] CSN_SCORE computed: %d / %d samples | subunits used=%d (%s) | PC1=%.1f%%",
+    "[%s|%s] CSN_SCORE (full-cohort PCA, SD=1): %d / %d stratum samples | subunits used=%d (%s) | PC1=%.1f%%",
     ds_id, stratum, csn_score_valid, length(csn_score_vec),
     csn_diag_df$n_subunits_used, csn_diag_df$subunits_used,
     csn_diag_df$pc1_var_explained_pct
@@ -766,7 +745,7 @@ run_limma_deg_one_dataset <- function(
     base_sub <- if (is_resid_predictor) sub("^resid_", "", pred_name) else pred_name
     pred_vec <- predictor_list[[pred_name]]
 
-    # Complete-case sample selection on predictor (+ CSN_SCORE for resid_*) and covariates
+    # Complete-case sample selection on predictor and covariates
     ok_pred <- is.finite(pred_vec)
     if (is_resid_predictor) {
       ok_pred <- ok_pred & is.finite(csn_score_vec)
@@ -808,8 +787,7 @@ run_limma_deg_one_dataset <- function(
       next
     }
 
-    # Exclude self-predictor protein BEFORE lmFit/eBayes/topTable so zero-residual
-    # self-regression never perturbs empirical Bayes priors or BH FDR adjustment.
+    # Exclude self-predictor protein prior to lmFit/eBayes
     if (pred_name != "CSN_SCORE") {
       self_ensembl_raw <- ensembl_ids_raw[csn_row_map[[base_sub]]]
       expr_sub <- expr_sub[rownames(expr_sub) != self_ensembl_raw, , drop = FALSE]
@@ -844,9 +822,30 @@ run_limma_deg_one_dataset <- function(
       next
     }
 
-    # Record per-protein non-missing counts on sam_use
+    # Record per-protein non-missing sample counts
     n_valid_per_gene <- rowSums(is.finite(expr_sub))
     names(n_valid_per_gene) <- rownames(expr_sub)
+    if (stratum == "TP53_interaction") {
+      n_mut_per_gene <- rowSums(is.finite(expr_sub[, sam_mut, drop = FALSE]))
+      n_wt_per_gene  <- rowSums(is.finite(expr_sub[, sam_wt,  drop = FALSE]))
+      names(n_mut_per_gene) <- rownames(expr_sub)
+      names(n_wt_per_gene)  <- rownames(expr_sub)
+      n_eff_per_gene <- 4 * as.numeric(n_mut_per_gene) * as.numeric(n_wt_per_gene) /
+        (as.numeric(n_mut_per_gene) + as.numeric(n_wt_per_gene))
+      names(n_eff_per_gene) <- rownames(expr_sub)
+      n_mut_total <- as.integer(length(sam_mut))
+      n_wt_total  <- as.integer(length(sam_wt))
+      n_eff_total <- 4 * as.numeric(n_mut_total) * as.numeric(n_wt_total) /
+        (as.numeric(n_mut_total) + as.numeric(n_wt_total))
+    } else {
+      n_mut_per_gene <- setNames(rep(NA_integer_, nrow(expr_sub)), rownames(expr_sub))
+      n_wt_per_gene  <- setNames(rep(NA_integer_, nrow(expr_sub)), rownames(expr_sub))
+      n_eff_per_gene <- as.numeric(n_valid_per_gene)
+      names(n_eff_per_gene) <- rownames(expr_sub)
+      n_mut_total <- NA_integer_
+      n_wt_total  <- NA_integer_
+      n_eff_total <- as.numeric(length(sam_use))
+    }
 
     # Build design data.frame
     design_df <- data.frame(
@@ -858,23 +857,6 @@ run_limma_deg_one_dataset <- function(
     if (is_resid_predictor) {
       csn_sub <- csn_score_vec[sam_use]
       design_df$csn_score_cov <- csn_sub
-
-      # Log predictor-CSN_SCORE collinearity diagnostic (Pearson r & VIF)
-      r_sub_csn <- suppressWarnings(stats::cor(pred_sub, csn_sub))
-      vif_val   <- if (is.finite(r_sub_csn) && abs(r_sub_csn) < 1) {
-        1 / (1 - r_sub_csn^2)
-      } else {
-        Inf
-      }
-      vif_records[[pred_name]] <- data.frame(
-        dataset        = ds_id,
-        stratum        = stratum,
-        predictor      = pred_name,
-        n_samples      = length(sam_use),
-        cor_with_CSN   = round(r_sub_csn, 4),
-        vif_bivariate  = round(vif_val, 3),
-        stringsAsFactors = FALSE
-      )
     }
 
     if (stratum == "TP53_interaction") {
@@ -896,9 +878,7 @@ run_limma_deg_one_dataset <- function(
       }
     }
 
-    # Construct model formula dynamically
-    # Note: for resid_* in TP53_interaction, include csn_score_cov * TP53_status
-    # to avoid omitted-interaction confounding (Keller 2014).
+    # Build model formula (include csn_score_cov * TP53_status for resid_* interactions)
     if (stratum == "TP53_interaction") {
       form_str <- if (is_resid_predictor) {
         "~ csn_abundance * TP53_status + csn_score_cov * TP53_status"
@@ -960,6 +940,25 @@ run_limma_deg_one_dataset <- function(
       next
     }
 
+    # Log bivariate AND centered multivariable target-coefficient VIF diagnostics
+    if (is_resid_predictor) {
+      r_sub_csn <- suppressWarnings(stats::cor(pred_sub, csn_sub))
+      vif_biv   <- if (is.finite(r_sub_csn) && abs(r_sub_csn) < 1) 1 / (1 - r_sub_csn^2) else Inf
+      vif_mv    <- compute_target_vif(design_df, form_str, coef_name, center_continuous = TRUE)
+      vif_records[[pred_name]] <- data.frame(
+        dataset                    = ds_id,
+        stratum                    = stratum,
+        predictor                  = pred_name,
+        target_coef                = coef_name,
+        n_samples                  = length(sam_use),
+        cor_with_CSN               = round(r_sub_csn, 4),
+        vif_bivariate              = round(vif_biv, 3),
+        vif_multivariable_centered = round(vif_mv, 3),
+        high_collinearity_gt10     = is.infinite(vif_mv) || (is.finite(vif_mv) && vif_mv > 10),
+        stringsAsFactors           = FALSE
+      )
+    }
+
     # Extract full table (BH FDR computed over all estimable genes)
     tt <- limma::topTable(
       fit,
@@ -969,7 +968,7 @@ run_limma_deg_one_dataset <- function(
       adjust.method = "BH"
     )
 
-    # Drop any protein whose target coefficient could not be estimated (e.g., partial NA)
+    # Drop proteins with non-estimable target coefficient
     estimable <- is.finite(tt$logFC) & is.finite(tt$t) & is.finite(tt$P.Value)
     n_unest   <- sum(!estimable)
     if (n_unest > 0L) {
@@ -989,19 +988,10 @@ run_limma_deg_one_dataset <- function(
     matched_symbols      <- unname(gene_symbols[matched_ensembl_raw])
     matched_ensembl_base <- sub("\\.[0-9]+$", "", matched_ensembl_raw)
 
-    # Flag is_predictor:
-    #   - Individual subunit: self row was excluded before lmFit -> FALSE for all rows
-    #   - CSN_SCORE: all CSN subunits contributed to PC1 -> TRUE for all CSN subunits
-    #   - resid_*: self row excluded before lmFit, and remaining CSN subunits
-    #     entered the CSN_SCORE covariate (inducing mechanical negative slopes)
-    #     -> TRUE for all CSN subunits so downstream GSEA excludes CSN artifacts.
-    if (pred_name == "CSN_SCORE" || is_resid_predictor) {
-      is_pred_flag <- (matched_ensembl_base %in% all_csn_ensembl_base)
-    } else {
-      is_pred_flag <- rep(FALSE, length(matched_ensembl_base))
-    }
+    # Flag CSN subunit proteins (BH_FDR = NA; excluded from target FDR and GSEA)
+    is_pred_flag <- (matched_ensembl_base %in% all_csn_ensembl_base)
 
-    # Compute BH FDR strictly over non-predictor target proteins
+    # Compute BH FDR over non-predictor target proteins
     bh_fdr_vec <- rep(NA_real_, nrow(tt))
     target_idx <- which(!is_pred_flag)
     if (length(target_idx) > 0L) {
@@ -1024,9 +1014,15 @@ run_limma_deg_one_dataset <- function(
       p_value          = tt$P.Value,
       BH_FDR           = bh_fdr_vec,
       B_statistic      = tt$B,
-      n_samples        = as.integer(n_valid_per_gene[matched_ensembl_raw]),
-      n_samples_total  = as.integer(length(sam_use)),
-      df_residual      = as.numeric(df_res_vec[matched_ensembl_raw]),
+      n_samples           = as.integer(n_valid_per_gene[matched_ensembl_raw]),
+      n_samples_MUT       = as.integer(n_mut_per_gene[matched_ensembl_raw]),
+      n_samples_WT        = as.integer(n_wt_per_gene[matched_ensembl_raw]),
+      n_samples_eff       = as.numeric(n_eff_per_gene[matched_ensembl_raw]),
+      n_samples_total     = as.integer(length(sam_use)),
+      n_samples_MUT_total = n_mut_total,
+      n_samples_WT_total  = n_wt_total,
+      n_samples_eff_total = n_eff_total,
+      df_residual         = as.numeric(df_res_vec[matched_ensembl_raw]),
       is_predictor     = is_pred_flag,
       stringsAsFactors = FALSE,
       check.names      = FALSE
@@ -1191,6 +1187,7 @@ if (length(all_results) > 0L) {
       n_genes_tested  = sum(is.finite(p_value)),
       median_n_valid  = stats::median(n_samples, na.rm = TRUE),
       n_samples       = dplyr::first(n_samples_total),
+      n_samples_eff   = round(dplyr::first(n_samples_eff_total), 2),
       n_sig_FDR_0.05  = sum(BH_FDR < 0.05, na.rm = TRUE),
       n_sig_FDR_0.10  = sum(BH_FDR < 0.10, na.rm = TRUE),
       n_sig_FDR_0.25  = sum(BH_FDR < 0.25, na.rm = TRUE),
@@ -1217,8 +1214,7 @@ if (length(all_results) > 0L) {
   print(as.data.frame(summary_df), row.names = FALSE)
 }
 
-# Save combined covariate imputation log directly from in-memory run results
-# (avoids re-reading prior combined logs on repeat executions)
+# Save combined covariate imputation log
 if (length(all_imp_logs) > 0L) {
   combined_imp <- data.table::rbindlist(all_imp_logs, use.names = TRUE, fill = TRUE)
   imp_combined_file <- file.path(OUT_ROOT, "ALL_datasets_ALL_strata_covariate_imputation_log.csv")

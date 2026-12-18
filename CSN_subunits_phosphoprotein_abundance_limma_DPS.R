@@ -1,83 +1,9 @@
 ################################################################################
-# CSN Subunits Phosphoprotein Abundance Differential Phosphorylation Pipeline
-# (limma DPS)
+# CSN Subunits Phosphosite Differential Abundance (Host-Protein-Adjusted Linear Model)
 #
-# Description:
-#   Genome-wide linear regression of protein-normalized tumor phosphosite
-#   abundance against each COP9 signalosome (CSN) subunit's protein abundance,
-#   a composite holocomplex activity score (CSN_SCORE), and CSN_SCORE-adjusted
-#   subunit predictors (resid_*) across 10 CPTAC pan-cancer cohorts from
-#   LinkedOmicsKB, stratified by TP53 somatic mutation status.
-#
-# Methodological Specifications:
-#   1. Phosphoproteomics & proteomics inputs and non-finite value sanitization:
-#      LinkedOmicsKB site-level log2 reference-intensity-normalized tumor
-#      phosphoproteomics (*_phospho_site_abundance_log2_reference_intensity_
-#      normalized_Tumor.txt) and matched gene-level tumor proteomics
-#      (*_proteomics_gene_abundance_log2_reference_intensity_normalized_
-#      Tumor.txt). Non-finite values (-Inf, Inf, NaN) in raw CPTAC matrices
-#      (e.g., -Inf entries present in 9/10 phospho cohorts) are coerced to
-#      NA_real_ PRIOR to normalization and modeling so they cannot corrupt
-#      linear model fits or empirical Bayes variance-trend estimation. Missing
-#      phosphosite abundances are NEVER imputed; sites with excessive
-#      missingness are filtered out and limma handles remaining NAs internally
-#      via per-site complete-case linear models.
-#   2. Protein-abundance normalization of phosphosites:
-#      Normalized phosphosite abundance is computed on matched tumor samples as:
-#        y_{ij} = log2(phospho_{ij}) - log2(protein_{g(i),j})
-#      removing confounding from total host-protein abundance changes
-#      (Zhang et al., 2014, Nature; Mertins et al., 2016, Nature;
-#      Gillette et al., 2020, Cell). Phosphosites lacking a matched host protein
-#      in the same cohort cannot be normalized and are excluded.
-#   3. Linear modeling & empirical Bayes moderation:
-#      Continuous-predictor linear models fitted via limma::lmFit() followed by
-#      empirical Bayes moderation with intensity-dependent variance trend and
-#      hyperparameter outlier robustness: limma::eBayes(fit, trend = TRUE,
-#      robust = TRUE) (Ritchie et al., 2015, NAR; Phipson et al., 2016,
-#      Ann Appl Stat).
-#   4. Predictors & mathematical coupling protection (`is_predictor`):
-#      - Individual CSN subunits (GPS1, COPS2-COPS8, COPS9): continuous log2
-#        protein abundance (effect size logFC = per 1 log2-abundance unit).
-#        Phosphosites on the predictor subunit itself (y = P_sub - X_sub
-#        regressed on X_sub) are subject to mathematical coupling
-#        (Kronmal, 1993, JRSS-A) and are flagged `is_predictor = TRUE`.
-#      - CSN_SCORE: PC1 of cross-sample z-scored CSN subunit protein abundances
-#        (mutually exclusive paralogs COPS7A and COPS7B averaged into COPS7*
-#        prior to PCA; sparse subunits with < 30% or < 10 valid values excluded
-#        before PCA; PC1 sign aligned to mean subunit z-score). All CSN subunit
-#        phosphosites are flagged `is_predictor = TRUE`.
-#      - resid_<SUBUNIT>: individual subunit protein abundance adjusted for
-#        CSN_SCORE to isolate subunit-specific effects beyond shared
-#        holocomplex abundance. All CSN subunit phosphosites are flagged
-#        `is_predictor = TRUE` because every CSN subunit contributes to
-#        CSN_SCORE.
-#   5. Covariates & missing covariate handling:
-#      Adjusted for Sex, Age, and Tumor Purity (WES_purity). Missing covariates
-#      within each cohort and stratum are imputed prior to model fitting (Sex:
-#      mode; Age: median; WES_purity: median) and audited in per-stratum and
-#      combined logs. Constant or all-NA covariates (e.g., Sex in single-sex
-#      BRCA, OV, UCEC) are dropped automatically.
-#   6. TP53 stratification & interaction modeling:
-#      Consumes <CANCER>_TP53_classification.csv from
-#      classify_TP53_mutation_for_linkedomicskb.R. Cohorts with < 10 samples in
-#      TP53_MUT or TP53_WT (CCRCC, LSCC, OV) are analyzed in TP53_all only.
-#      In TP53_interaction (union of MUT and WT):
-#      - Base formula: ~ csn_abundance * TP53_status + covariates (WT reference).
-#      - resid_* formula: ~ csn_abundance * TP53_status +
-#        csn_score_cov * TP53_status + covariates, including the
-#        csn_score_cov:TP53_status interaction to prevent omitted-interaction
-#        confounding (Keller, 2014, Biol Psychiatry).
-#      - Both predictor-level (>= 10 valid samples per TP53 arm) and site-level
-#        (>= max(5, ceiling(0.30 * n_arm)) valid observations per TP53 arm)
-#        filters are enforced prior to fitting.
-#   7. Multiple testing & exact sample counts:
-#      Benjamini-Hochberg (BH) FDR is computed strictly across estimable
-#      non-predictor phosphosites (`!is_predictor`) per (dataset, stratum,
-#      predictor); rows with `is_predictor == TRUE` retain logFC, t_statistic,
-#      and p_value for auditability while receiving BH_FDR = NA. Output records
-#      both exact per-site non-missing sample count (`n_samples`) for
-#      site-level meta-analysis weighting and predictor-level cohort size
-#      (`n_samples_total`) for pathway-level PTM-SEA / GSEA meta-analysis.
+# Input : CPTAC tumor phosphoproteomics, proteomics (CSN predictors & host protein), clinical metadata, and TP53 status (10 cohorts).
+# Method: Per-site host-protein-adjusted linear regression with empirical Bayes variance moderation across CSN predictors and TP53 strata.
+# Output: Per-cohort DPS CSV tables, PCA/VIF diagnostics, and summary tables.
 ################################################################################
 
 # ==============================================================================
@@ -107,8 +33,7 @@ if (length(missing_cran) > 0L || length(missing_bioc) > 0L) {
   stop(msg, call. = FALSE)
 }
 
-# Load Bioconductor annotation packages BEFORE dplyr so tidyverse verbs
-# (select, filter, rename, first) remain unmasked.
+# Load Bioconductor annotation packages before dplyr to avoid verb masking
 suppressPackageStartupMessages({
   library(AnnotationDbi)
   library(org.Hs.eg.db)
@@ -170,9 +95,7 @@ resolve_base_path <- function() {
   )
 }
 
-# Execution & combined-table export toggles
-# Set RE_RUN_MAIN_ANALYSIS <- FALSE only if re-aggregating already generated
-# per-predictor CSVs without re-running limma.
+# Execution and combined-table export toggles
 RE_RUN_MAIN_ANALYSIS        <- TRUE
 EXPORT_PER_DATASET_COMBINED <- TRUE
 EXPORT_PER_STRATUM_COMBINED <- FALSE
@@ -210,19 +133,16 @@ CANONICAL_CSN_ENSEMBL <- c(
 # TP53 stratification strata
 TP53_STRATA <- c("TP53_all", "TP53_MUT", "TP53_WT", "TP53_interaction")
 
-# Cohorts excluded from TP53 stratification (< 10 samples in MUT or WT):
-#   CCRCC: 5 TP53_MUT / 98 TP53_WT
-#   LSCC:  103 TP53_MUT / 5 TP53_WT
-#   OV:    77 TP53_MUT / 5 TP53_WT
+# Cohorts excluded from TP53 stratification (< 10 MUT or WT samples)
 DS_SKIP_TP53_STRATIFICATION <- c("CCRCC", "LSCC", "OV")
 
 # Filtering and modeling thresholds
 MIN_SAMPLES_PER_PREDICTOR <- 10L  # minimum valid samples for a predictor
-MIN_SAMPLES_PER_ARM       <- 10L  # minimum valid samples per TP53 arm in interaction
-MIN_SAMPLES_PER_SITE      <- 10L  # minimum non-NA observations per phosphosite
-MIN_NONMISSING_PROP       <- 0.30 # minimum non-NA proportion per site / PCA subunit
-MIN_SITE_SAMPLES_PER_ARM  <- 5L   # minimum non-NA observations per TP53 arm in interaction
-MIN_CSN_MEMBERS_FOR_PCA   <- 5L   # minimum non-missing CSN subunits per sample for CSN_SCORE
+MIN_SAMPLES_PER_ARM       <- 10L  # min samples per TP53 arm
+MIN_SAMPLES_PER_SITE      <- 10L  # min non-NA per site
+MIN_NONMISSING_PROP       <- 0.30 # min non-NA proportion
+MIN_SITE_SAMPLES_PER_ARM  <- 5L   # min non-NA per TP53 arm
+MIN_CSN_MEMBERS_FOR_PCA   <- 5L   # min CSN subunits for PCA
 
 # Validate required input files upfront
 prot_paths <- setNames(
@@ -279,10 +199,16 @@ message("[Mapping] Building comprehensive Ensembl gene ID to HGNC symbol mapping
 all_ensembl_map <- suppressMessages(AnnotationDbi::select(
   org.Hs.eg.db,
   keys    = AnnotationDbi::keys(org.Hs.eg.db, keytype = "ENSEMBL"),
-  columns = c("ENSEMBL", "SYMBOL"),
+  columns = c("ENSEMBL", "SYMBOL", "GENETYPE"),
   keytype = "ENSEMBL"
 ))
 all_ensembl_map <- all_ensembl_map[!is.na(all_ensembl_map$SYMBOL), ]
+
+# For 1:many Ensembl-to-Symbol mappings, prefer canonical protein-coding symbols
+is_pc_row      <- !is.na(all_ensembl_map$GENETYPE) & (all_ensembl_map$GENETYPE == "protein-coding")
+is_loc_row     <- grepl("^LOC[0-9]+$", all_ensembl_map$SYMBOL)
+is_readthrough <- grepl("-", all_ensembl_map$SYMBOL, fixed = TRUE)
+all_ensembl_map <- all_ensembl_map[order(!is_pc_row, is_loc_row, is_readthrough, all_ensembl_map$SYMBOL), ]
 all_ensembl_map <- all_ensembl_map[!duplicated(all_ensembl_map$ENSEMBL), ]
 
 ensembl_to_symbol <- setNames(all_ensembl_map$SYMBOL, all_ensembl_map$ENSEMBL)
@@ -322,11 +248,11 @@ message(sprintf("[Mapping] Verified %d / %d CSN subunits against canonical GRCh3
 # Section 3: Helper Functions
 # ==============================================================================
 
-#' Impute missing clinical/histological covariates (Sex: mode; Age & Purity: median)
+#' Impute missing covariates (Sex: mode; Age & Purity: median)
 impute_covariates <- function(cov_df) {
   log_entries <- list()
 
-  # Sex: numeric binary (Female = 0, Male = 1); impute with mode preserving numeric type
+  # Sex: numeric binary (Female = 0, Male = 1)
   if ("sex" %in% names(cov_df)) {
     n_miss  <- sum(is.na(cov_df$sex))
     n_total <- nrow(cov_df)
@@ -416,11 +342,6 @@ get_tp53_sample_lists <- function(ds_id, tp53_dir = TP53_DIR) {
 }
 
 #' Compute CSN_SCORE (PCA PC1 of z-scored CSN subunit protein abundances)
-#'
-#' Subunits with insufficient finite observations (< max(min_samples_subunit,
-#' ceiling(n_samples * min_prop_subunit))) are excluded BEFORE PCA so severely
-#' sparse or all-NA subunits (e.g., COPS9 in PDAC/COAD) never trigger NaN
-#' values or inconsistent fallback algorithms.
 build_csn_score <- function(mat0,
                             subunits            = CSN_SUBUNITS,
                             combine_7AB         = TRUE,
@@ -442,6 +363,7 @@ build_csn_score <- function(mat0,
     n_pca_features         = 0L,
     pc1_var_explained_pct  = NA_real_,
     pc2_var_explained_pct  = NA_real_,
+    pc1_raw_sd             = NA_real_,
     pc1_loadings           = NA_character_,
     stringsAsFactors       = FALSE
   )
@@ -490,9 +412,14 @@ build_csn_score <- function(mat0,
   rownames(X) <- used_sub
   colnames(X) <- keep_sam
 
+  # Combine COPS7A and COPS7B into standardized COPS7* for PCA
   if (combine_7AB && all(c("COPS7A", "COPS7B") %in% rownames(X))) {
-    Z7 <- colMeans(X[c("COPS7A", "COPS7B"), , drop = FALSE], na.rm = TRUE)
-    X  <- rbind(
+    Z7  <- colMeans(X[c("COPS7A", "COPS7B"), , drop = FALSE], na.rm = TRUE)
+    sd7 <- stats::sd(Z7, na.rm = TRUE)
+    if (is.finite(sd7) && sd7 > 0) {
+      Z7 <- (Z7 - mean(Z7, na.rm = TRUE)) / sd7
+    }
+    X <- rbind(
       X[setdiff(rownames(X), c("COPS7A", "COPS7B")), , drop = FALSE],
       "COPS7*" = Z7
     )
@@ -517,6 +444,12 @@ build_csn_score <- function(mat0,
     loadings <- -loadings
   }
 
+  # Standardize CSN_SCORE to mean 0, SD 1 across cohort
+  sc_raw_sd <- stats::sd(sc, na.rm = TRUE)
+  if (is.finite(sc_raw_sd) && sc_raw_sd > 0) {
+    sc <- (sc - mean(sc, na.rm = TRUE)) / sc_raw_sd
+  }
+
   s_out <- s_na
   s_out[keep_sam] <- as.numeric(sc)
 
@@ -536,11 +469,219 @@ build_csn_score <- function(mat0,
     n_pca_features         = nrow(X),
     pc1_var_explained_pct  = pc1_pct,
     pc2_var_explained_pct  = pc2_pct,
+    pc1_raw_sd             = round(sc_raw_sd, 4),
     pc1_loadings           = load_str,
     stringsAsFactors       = FALSE
   )
 
   list(score = s_out, diagnostics = diag_df)
+}
+
+#' Compute VIF for target coefficient (mean-centering continuous predictors)
+compute_target_vif <- function(design_df, form_str, coef_name, center_continuous = TRUE) {
+  df_use <- design_df
+  if (isTRUE(center_continuous)) {
+    for (col_nm in intersect(c("csn_abundance", "csn_score_cov"), names(df_use))) {
+      v <- df_use[[col_nm]]
+      if (is.numeric(v) && all(is.finite(v))) {
+        df_use[[col_nm]] <- v - mean(v)
+      }
+    }
+  }
+  dm <- tryCatch(stats::model.matrix(stats::as.formula(form_str), data = df_use),
+                 error = function(e) NULL)
+  if (is.null(dm) || !(coef_name %in% colnames(dm))) return(NA_real_)
+  non_int <- setdiff(colnames(dm), "(Intercept)")
+  if (length(non_int) < 2L || !(coef_name %in% non_int)) return(1.0)
+  y_col <- dm[, coef_name]
+  X_oth <- dm[, setdiff(colnames(dm), coef_name), drop = FALSE]
+  sst   <- sum((y_col - mean(y_col))^2)
+  if (!is.finite(sst) || sst <= 0) return(Inf)
+  fit_v <- stats::lm.fit(x = X_oth, y = y_col)
+  r2    <- 1 - sum(fit_v$residuals^2) / sst
+  if (!is.finite(r2) || r2 >= 1) return(Inf)
+  1 / (1 - max(0, r2))
+}
+
+#' Fit per-site host-protein-adjusted linear regression with limma::squeezeVar
+fit_persite_lm_squeezevar <- function(phospho_sub,
+                                  prot_sub_all,
+                                  prot_idx_sub,
+                                  valid_mask,
+                                  design_mat,
+                                  coef_name) {
+  if (!(coef_name %in% colnames(design_mat))) {
+    return(NULL)
+  }
+
+  X_nuis         <- design_mat[, colnames(design_mat) != coef_name, drop = FALSE]
+  x_target       <- as.numeric(design_mat[, coef_name])
+  n_nuis         <- ncol(X_nuis)
+  host_col_idx   <- n_nuis + 1L
+  target_col_idx <- n_nuis + 2L
+
+  n_sites       <- nrow(phospho_sub)
+  site_ids      <- rownames(phospho_sub)
+  beta_vec      <- rep(NA_real_, n_sites)
+  u_vec         <- rep(NA_real_, n_sites)
+  s2_vec        <- rep(NA_real_, n_sites)
+  df_res_vec    <- rep(NA_real_, n_sites)
+  amean_vec     <- rep(NA_real_, n_sites)
+  host_beta_vec <- rep(NA_real_, n_sites)
+  host_p_vec    <- rep(NA_real_, n_sites)
+
+  for (i in seq_len(n_sites)) {
+    ok  <- which(valid_mask[i, ])
+    n_i <- length(ok)
+    if (n_i < 3L) next
+
+    y_i <- phospho_sub[i, ok]
+    sd_y <- stats::sd(y_i)
+    if (!is.finite(sd_y) || sd_y == 0) next
+
+    h_i <- prot_sub_all[prot_idx_sub[i], ok]
+    Xi  <- cbind(X_nuis[ok, , drop = FALSE], h_i, x_target[ok])
+
+    fit_i <- stats::.lm.fit(Xi, y_i)
+    r     <- fit_i$rank
+    df_i  <- n_i - r
+    if (df_i < 1L || r < 2L) next
+
+    piv  <- fit_i$pivot[seq_len(r)]
+    pt_t <- match(target_col_idx, piv)
+    if (is.na(pt_t)) next
+
+    R_inv <- tryCatch(
+      chol2inv(fit_i$qr[seq_len(r), seq_len(r), drop = FALSE]),
+      error = function(e) NULL
+    )
+    if (is.null(R_inv)) next
+
+    u_t2 <- R_inv[pt_t, pt_t]
+    if (!is.finite(u_t2) || u_t2 <= 0) next
+
+    s2_i <- sum(fit_i$residuals^2) / df_i
+    if (!is.finite(s2_i) || s2_i < 0) next
+
+    beta_vec[i]   <- fit_i$coefficients[pt_t]
+    u_vec[i]      <- sqrt(u_t2)
+    s2_vec[i]     <- s2_i
+    df_res_vec[i] <- as.numeric(df_i)
+    amean_vec[i]  <- mean(y_i)
+
+    pt_h <- match(host_col_idx, piv)
+    if (!is.na(pt_h)) {
+      hb   <- fit_i$coefficients[pt_h]
+      u_h2 <- R_inv[pt_h, pt_h]
+      host_beta_vec[i] <- hb
+      if (is.finite(u_h2) && u_h2 > 0 && s2_i > 0) {
+        t_h <- hb / sqrt(s2_i * u_h2)
+        host_p_vec[i] <- 2 * stats::pt(-abs(t_h), df = df_i)
+      }
+    }
+  }
+
+  est <- which(
+    is.finite(beta_vec) &
+      is.finite(u_vec) & (u_vec > 0) &
+      is.finite(s2_vec) & (s2_vec >= 0) &
+      is.finite(df_res_vec) & (df_res_vec >= 1) &
+      is.finite(amean_vec)
+  )
+  if (length(est) == 0L) {
+    return(NULL)
+  }
+
+  # Empirical Bayes variance moderation (intensity-trended, robust)
+  use_trend <- length(est) >= 10L
+  eb <- tryCatch(
+    limma::squeezeVar(
+      var       = s2_vec[est],
+      df        = df_res_vec[est],
+      covariate = if (use_trend) amean_vec[est] else NULL,
+      robust    = TRUE
+    ),
+    error = function(e) {
+      warning("squeezeVar(covariate=AveExpr, robust=TRUE) failed (",
+              conditionMessage(e), "); retrying without intensity trend.",
+              call. = FALSE)
+      limma::squeezeVar(var = s2_vec[est], df = df_res_vec[est], robust = TRUE)
+    }
+  )
+
+  s2_post  <- as.numeric(eb$var.post)
+  s2_prior <- as.numeric(eb$var.prior)
+  df_prior <- as.numeric(eb$df.prior)
+  if (length(df_prior) == 1L) {
+    df_prior <- rep(df_prior, length(est))
+  }
+  if (length(s2_prior) == 1L) {
+    s2_prior <- rep(s2_prior, length(est))
+  }
+
+  df_res_est <- df_res_vec[est]
+  df_pooled  <- sum(df_res_est, na.rm = TRUE)
+  df_total   <- pmin(df_res_est + df_prior, df_pooled)
+
+  beta_est <- beta_vec[est]
+  u_est    <- u_vec[est]
+  t_mod    <- ifelse(is.finite(s2_post) & s2_post > 0,
+                     beta_est / (u_est * sqrt(s2_post)),
+                     NA_real_)
+  p_mod    <- 2 * stats::pt(-abs(t_mod), df = df_total)
+
+  # Empirical Bayes log-odds (B-statistic), matching limma::eBayes()
+  b_stat <- rep(NA_real_, length(est))
+  ok_b   <- is.finite(t_mod) & is.finite(u_est) & is.finite(df_total) & (df_total > 0)
+  if (any(ok_b)) {
+    prop_b       <- 0.01
+    med_s2_prior <- stats::median(s2_prior[is.finite(s2_prior) & s2_prior > 0], na.rm = TRUE)
+    if (is.finite(med_s2_prior) && med_s2_prior > 0) {
+      var_prior_lim <- c(0.1, 4)^2 / med_s2_prior
+      v0 <- tryCatch(
+        limma::tmixture.vector(t_mod[ok_b], u_est[ok_b], df_total[ok_b], prop_b, var_prior_lim),
+        error = function(e) NA_real_
+      )
+      if (!is.finite(v0) || v0 <= 0) {
+        v0 <- 1 / med_s2_prior
+      }
+      r_b    <- (u_est[ok_b]^2 + v0) / (u_est[ok_b]^2)
+      t2_b   <- t_mod[ok_b]^2
+      dfp_b  <- df_prior[ok_b]
+      dft_b  <- df_total[ok_b]
+      inf_b  <- dfp_b > 1e6
+      kern_b <- numeric(length(t2_b))
+      if (any(inf_b)) {
+        kern_b[inf_b] <- t2_b[inf_b] * (1 - 1 / r_b[inf_b]) / 2
+      }
+      if (any(!inf_b)) {
+        nf <- !inf_b
+        kern_b[nf] <- (1 + dft_b[nf]) / 2 *
+          log((t2_b[nf] + dft_b[nf]) / (t2_b[nf] / r_b[nf] + dft_b[nf]))
+      }
+      b_stat[ok_b] <- log(prop_b / (1 - prop_b)) - log(r_b) / 2 + kern_b
+    }
+  }
+
+  out_df <- data.frame(
+    phospho_site_id      = site_ids[est],
+    logFC                = beta_est,
+    AveExpr              = amean_vec[est],
+    t_statistic          = t_mod,
+    p_value              = p_mod,
+    B_statistic          = b_stat,
+    host_protein_beta    = host_beta_vec[est],
+    host_protein_p_value = host_p_vec[est],
+    df_residual          = df_res_est,
+    df_prior             = df_prior,
+    df_total             = df_total,
+    s2_post              = s2_post,
+    stringsAsFactors     = FALSE
+  )
+
+  # Drop any site where moderation yielded non-finite statistics
+  fin_mod <- is.finite(out_df$logFC) & is.finite(out_df$t_statistic) & is.finite(out_df$p_value)
+  out_df[fin_mod, , drop = FALSE]
 }
 
 # ==============================================================================
@@ -625,9 +766,7 @@ run_limma_dps_one_dataset <- function(
   phospho_idx_col <- names(phospho_dt)[1]
   phospho_ids_raw <- as.character(phospho_dt[[phospho_idx_col]])
 
-  # Parse phosphosite IDs:
-  #   Format: ENSG00000048028.11|ENSP00000003302.4|S1053|PPTIRPNSPYDLCSR|1
-  #   Fields: ensembl_gene | ensembl_protein | phospho_site | 15mer_flanking | multiplicity
+  # Parse phosphosite IDs (ensembl_gene|ensembl_protein|site|15mer|multiplicity)
   id_parts          <- data.table::tstrsplit(phospho_ids_raw, "|", fixed = TRUE)
   phospho_gene_ids  <- as.character(id_parts[[1]])
   phospho_gene_base <- sub("\\.[0-9]+$", "", phospho_gene_ids)
@@ -651,8 +790,7 @@ run_limma_dps_one_dataset <- function(
   rownames(phospho_mat) <- phospho_ids_raw
   storage.mode(phospho_mat) <- "double"
 
-  # Critical sanitization: raw CPTAC phospho files contain -Inf entries in 9/10 cohorts.
-  # Coerce all non-finite values to NA_real_ BEFORE subtraction, filtering, and limma.
+  # Coerce non-finite entries (-Inf/Inf) to NA before filtering and modeling
   n_nonfin_phospho <- sum(!is.na(phospho_mat) & !is.finite(phospho_mat))
   if (n_nonfin_phospho > 0L) {
     n_nonfin_rows <- sum(rowSums(!is.na(phospho_mat) & !is.finite(phospho_mat)) > 0L)
@@ -666,48 +804,48 @@ run_limma_dps_one_dataset <- function(
   message(sprintf("[%s|%s] Raw phospho site matrix: %d sites x %d matched samples",
                   ds_id, stratum, nrow(phospho_mat), length(common_samples)))
 
-  # --- 4c. Vectorized protein-abundance normalization -----------------------
-  #   normalized_phospho = log2(phospho) - log2(protein)
+  # --- 4c. Match phosphosites to host-protein rows --------------------------
 
-  prot_mat_common <- prot_mat[, common_samples, drop = FALSE]
-  prot_row_idx    <- unname(prot_base_to_row[phospho_gene_base])
-  has_prot        <- !is.na(prot_row_idx)
-  n_normalized    <- sum(has_prot)
-  n_no_protein    <- sum(!has_prot)
+  prot_mat_common   <- prot_mat[, common_samples, drop = FALSE]
+  site_prot_row_idx <- unname(prot_base_to_row[phospho_gene_base])
+  has_prot          <- !is.na(site_prot_row_idx)
+  n_matched_prot    <- sum(has_prot)
+  n_no_protein      <- sum(!has_prot)
 
-  norm_mat <- matrix(
-    NA_real_,
-    nrow     = nrow(phospho_mat),
-    ncol     = ncol(phospho_mat),
-    dimnames = dimnames(phospho_mat)
-  )
-  if (n_normalized > 0L) {
-    norm_mat[has_prot, ] <- phospho_mat[has_prot, , drop = FALSE] -
-                            prot_mat_common[prot_row_idx[has_prot], , drop = FALSE]
+  message(sprintf("[%s|%s] Host-protein matching for per-site linear model: %d / %d sites matched; %d without host protein",
+                  ds_id, stratum, n_matched_prot, nrow(phospho_mat), n_no_protein))
+
+  if (n_matched_prot == 0L) {
+    message(sprintf("[%s|%s] No phosphosites matched to host protein, skip", ds_id, stratum))
+    return(invisible(NULL))
   }
-  norm_mat[!is.finite(norm_mat)] <- NA_real_
-  phospho_mat <- norm_mat
-  rm(norm_mat)
 
-  message(sprintf("[%s|%s] Phospho-by-protein normalization: %d / %d sites matched; %d without host protein",
-                  ds_id, stratum, n_normalized, nrow(phospho_mat), n_no_protein))
+  # Retain sites with matched host protein and >= 1 paired finite observation
+  paired_any_fin <- rep(FALSE, nrow(phospho_mat))
+  paired_any_fin[has_prot] <- rowSums(
+    is.finite(phospho_mat[has_prot, , drop = FALSE]) &
+      is.finite(prot_mat_common[site_prot_row_idx[has_prot], , drop = FALSE])
+  ) > 0L
 
-  # Remove sites with zero finite observations after normalization
-  has_any_fin <- rowSums(is.finite(phospho_mat)) > 0L
-  if (!all(has_any_fin)) {
-    n_drop_na <- sum(!has_any_fin)
-    phospho_mat          <- phospho_mat[has_any_fin, , drop = FALSE]
-    phospho_ids_raw      <- phospho_ids_raw[has_any_fin]
-    phospho_gene_ids     <- phospho_gene_ids[has_any_fin]
-    phospho_gene_base    <- phospho_gene_base[has_any_fin]
-    phospho_site_lbl     <- phospho_site_lbl[has_any_fin]
-    phospho_flanking     <- phospho_flanking[has_any_fin]
-    phospho_gene_symbols <- phospho_gene_symbols[has_any_fin]
-    message(sprintf("[%s|%s] Removed %d all-NA sites after normalization; %d sites remaining",
-                    ds_id, stratum, n_drop_na, nrow(phospho_mat)))
+  if (!all(paired_any_fin)) {
+    n_drop_unpaired      <- sum(!paired_any_fin)
+    phospho_mat          <- phospho_mat[paired_any_fin, , drop = FALSE]
+    site_prot_row_idx    <- site_prot_row_idx[paired_any_fin]
+    phospho_ids_raw      <- phospho_ids_raw[paired_any_fin]
+    phospho_gene_ids     <- phospho_gene_ids[paired_any_fin]
+    phospho_gene_base    <- phospho_gene_base[paired_any_fin]
+    phospho_site_lbl     <- phospho_site_lbl[paired_any_fin]
+    phospho_flanking     <- phospho_flanking[paired_any_fin]
+    phospho_gene_symbols <- phospho_gene_symbols[paired_any_fin]
+    message(sprintf("[%s|%s] Removed %d site(s) without paired finite (phospho, host_protein) values; %d sites remaining",
+                    ds_id, stratum, n_drop_unpaired, nrow(phospho_mat)))
   }
+  names(site_prot_row_idx) <- phospho_ids_raw
 
   all_sample_ids <- common_samples
+
+  # Retain full matched-cohort proteomics for fixed per-cohort CSN_SCORE PCA
+  prot_mat_full <- prot_mat_common
 
   # --- 4d. Subset samples by TP53 stratum -----------------------------------
 
@@ -723,7 +861,7 @@ run_limma_dps_one_dataset <- function(
     all_sample_ids  <- sam_stratum
   }
 
-  message(sprintf("[%s|%s] Working normalized phospho matrix: %d sites x %d samples",
+  message(sprintf("[%s|%s] Working raw log2 phospho matrix (per-site linear model): %d sites x %d samples",
                   ds_id, stratum, nrow(phospho_mat), ncol(phospho_mat)))
 
   # --- 4e. Identify CSN subunit rows in matched proteomics matrix -----------
@@ -756,10 +894,10 @@ run_limma_dps_one_dataset <- function(
                   ds_id, stratum, length(present_sub), length(subunits),
                   paste(present_sub, collapse = ", ")))
 
-  # CSN_SCORE is always constructed from CSN subunit PROTEIN abundances
-  mat0_csn <- prot_mat_common[unlist(csn_row_map), , drop = FALSE]
-  rownames(mat0_csn) <- present_sub
-  storage.mode(mat0_csn) <- "double"
+  # Construct CSN_SCORE from full-cohort CSN subunit protein abundances
+  mat0_csn_full <- prot_mat_full[unlist(csn_row_map), , drop = FALSE]
+  rownames(mat0_csn_full) <- present_sub
+  storage.mode(mat0_csn_full) <- "double"
 
   # --- 4f. Read and impute clinical/histological covariates -----------------
 
@@ -842,10 +980,9 @@ run_limma_dps_one_dataset <- function(
                   ds_id, stratum,
                   if (ncol(cov_use) > 0L) paste(names(cov_use), collapse = ", ") else "(none)"))
 
-  # --- 4g. Build predictor list: subunits + CSN_SCORE + resid_* -------------
-
-  csn_res       <- build_csn_score(
-    mat0                = mat0_csn,
+  # --- 4g. Build predictors: subunits, CSN_SCORE, resid_* -------------------
+  csn_res <- build_csn_score(
+    mat0                = mat0_csn_full,
     subunits            = present_sub,
     combine_7AB         = TRUE,
     min_members         = MIN_CSN_MEMBERS_FOR_PCA,
@@ -853,15 +990,22 @@ run_limma_dps_one_dataset <- function(
     min_samples_subunit = min_n_site,
     min_prop_subunit    = min_prop
   )
-  csn_score_vec <- csn_res$score
-  csn_diag_df   <- cbind(
-    data.frame(dataset = ds_id, stratum = stratum, stringsAsFactors = FALSE),
+  csn_score_vec <- csn_res$score[all_sample_ids]
+  names(csn_score_vec) <- all_sample_ids
+  csn_score_valid <- sum(is.finite(csn_score_vec))
+  csn_diag_df <- cbind(
+    data.frame(
+      dataset                     = ds_id,
+      stratum                     = stratum,
+      score_basis                 = "full_cohort_PCA_unitSD",
+      n_samples_scored_in_stratum = as.integer(csn_score_valid),
+      stringsAsFactors            = FALSE
+    ),
     csn_res$diagnostics
   )
 
-  csn_score_valid <- sum(is.finite(csn_score_vec))
   message(sprintf(
-    "[%s|%s] CSN_SCORE computed: %d / %d samples | subunits used=%d (%s) | PC1=%.1f%%",
+    "[%s|%s] CSN_SCORE (full-cohort protein PCA, SD=1): %d / %d stratum samples | subunits used=%d (%s) | PC1=%.1f%%",
     ds_id, stratum, csn_score_valid, length(csn_score_vec),
     csn_diag_df$n_subunits_used, csn_diag_df$subunits_used,
     csn_diag_df$pc1_var_explained_pct
@@ -904,21 +1048,21 @@ run_limma_dps_one_dataset <- function(
     stringsAsFactors  = FALSE
   )
 
-  # --- 4h. Run limma DPS for each predictor ---------------------------------
+  # --- 4h. Run per-site linear regression + squeezeVar per predictor --------
 
   all_dps_results <- if (export_ds_comb || return_full) list() else NULL
   summary_records <- list()
   vif_records     <- list()
 
   for (pred_name in names(predictor_list)) {
-    message(sprintf("\n  [%s|%s | %s] Running limma DPS analysis ...",
+    message(sprintf("\n  [%s|%s | %s] Running per-site linear model + squeezeVar DPS analysis ...",
                     ds_id, stratum, pred_name))
 
     is_resid_predictor <- startsWith(pred_name, "resid_")
     base_sub <- if (is_resid_predictor) sub("^resid_", "", pred_name) else pred_name
     pred_vec <- predictor_list[[pred_name]]
 
-    # Complete-case sample selection on predictor (+ CSN_SCORE for resid_*) and covariates
+    # Complete-case sample selection on predictor and covariates
     ok_pred <- is.finite(pred_vec)
     if (is_resid_predictor) {
       ok_pred <- ok_pred & is.finite(csn_score_vec)
@@ -943,15 +1087,38 @@ run_limma_dps_one_dataset <- function(
         ))
         next
       }
-      message(sprintf("  [%s|%s | %s] Samples used: %d (MUT=%d, WT=%d)",
-                      ds_id, stratum, pred_name, length(sam_use), length(sam_mut), length(sam_wt)))
+      n_mut_total <- as.integer(length(sam_mut))
+      n_wt_total  <- as.integer(length(sam_wt))
+      n_eff_total <- 4 * as.numeric(n_mut_total) * as.numeric(n_wt_total) /
+        (as.numeric(n_mut_total) + as.numeric(n_wt_total))
+      message(sprintf("  [%s|%s | %s] Samples used: %d (MUT=%d, WT=%d, N_eff=%.2f)",
+                      ds_id, stratum, pred_name, length(sam_use),
+                      n_mut_total, n_wt_total, n_eff_total))
     } else {
+      n_mut_total <- NA_integer_
+      n_wt_total  <- NA_integer_
+      n_eff_total <- as.numeric(length(sam_use))
       message(sprintf("  [%s|%s | %s] Samples used: %d / %d",
                       ds_id, stratum, pred_name, length(sam_use), length(all_sample_ids)))
     }
 
-    phospho_sub <- phospho_mat[, sam_use, drop = FALSE]
-    pred_sub    <- pred_vec[sam_use]
+    # Exclude self-subunit phosphosites prior to modeling
+    if (pred_name != "CSN_SCORE") {
+      self_ens_base <- sub("\\.[0-9]+$", "", prot_ensembl_ids_raw[csn_row_map[[base_sub]]])
+      keep_nonself  <- (phospho_gene_base != self_ens_base)
+      n_self_drop   <- sum(!keep_nonself)
+      if (n_self_drop > 0L) {
+        message(sprintf("  [%s|%s | %s] Excluded %d self-subunit phosphosite(s) prior to per-site linear model",
+                        ds_id, stratum, pred_name, n_self_drop))
+      }
+    } else {
+      keep_nonself <- rep(TRUE, nrow(phospho_mat))
+    }
+
+    phospho_sub  <- phospho_mat[keep_nonself, sam_use, drop = FALSE]
+    prot_sub_all <- prot_mat_common[, sam_use, drop = FALSE]
+    prot_idx_sub <- unname(site_prot_row_idx[rownames(phospho_sub)])
+    pred_sub     <- pred_vec[sam_use]
 
     if (!is.finite(stats::sd(pred_sub)) || stats::sd(pred_sub) == 0) {
       message(sprintf("  [%s|%s | %s] Predictor has zero variance on valid samples, skip",
@@ -959,40 +1126,62 @@ run_limma_dps_one_dataset <- function(
       next
     }
 
-    # Site-level non-missingness filtering (overall + per-arm in TP53_interaction)
-    n_nonmissing <- rowSums(is.finite(phospho_sub))
+    # Paired completeness mask: finite phosphosite AND finite host protein
+    valid_mask <- is.finite(phospho_sub) &
+      is.finite(prot_sub_all[prot_idx_sub, , drop = FALSE])
+
+    # Filter phosphosites by paired non-missingness
+    n_nonmissing <- rowSums(valid_mask)
     threshold    <- max(min_n_site, ceiling(length(sam_use) * min_prop))
     site_keep    <- (n_nonmissing >= threshold)
 
     if (stratum == "TP53_interaction") {
-      n_mut_s    <- rowSums(is.finite(phospho_sub[, sam_mut, drop = FALSE]))
-      n_wt_s     <- rowSums(is.finite(phospho_sub[, sam_wt, drop = FALSE]))
+      mut_cols   <- which(sam_use %in% sam_mut)
+      wt_cols    <- which(sam_use %in% sam_wt)
+      n_mut_s    <- rowSums(valid_mask[, mut_cols, drop = FALSE])
+      n_wt_s     <- rowSums(valid_mask[, wt_cols,  drop = FALSE])
       thresh_mut <- max(min_site_arm, ceiling(length(sam_mut) * min_prop))
       thresh_wt  <- max(min_site_arm, ceiling(length(sam_wt) * min_prop))
       site_keep  <- site_keep & (n_mut_s >= thresh_mut) & (n_wt_s >= thresh_wt)
       message(sprintf(
-        "  [%s|%s | %s] Phosphosites retained (total >= %d, MUT >= %d, WT >= %d): %d / %d",
+        "  [%s|%s | %s] Phosphosites retained (paired total >= %d, MUT >= %d, WT >= %d): %d / %d",
         ds_id, stratum, pred_name, threshold, thresh_mut, thresh_wt,
         sum(site_keep), length(site_keep)
       ))
     } else {
-      message(sprintf("  [%s|%s | %s] Phosphosites retained (>= %d non-NA): %d / %d",
+      message(sprintf("  [%s|%s | %s] Phosphosites retained (paired >= %d non-NA): %d / %d",
                       ds_id, stratum, pred_name, threshold,
                       sum(site_keep), length(site_keep)))
     }
 
-    phospho_sub <- phospho_sub[site_keep, , drop = FALSE]
+    phospho_sub  <- phospho_sub[site_keep, , drop = FALSE]
+    prot_idx_sub <- prot_idx_sub[site_keep]
+    valid_mask   <- valid_mask[site_keep, , drop = FALSE]
+
     if (nrow(phospho_sub) == 0L) {
-      message(sprintf("  [%s|%s | %s] No phosphosites passed missingness filter, skip",
+      message(sprintf("  [%s|%s | %s] No phosphosites passed paired missingness filter, skip",
                       ds_id, stratum, pred_name))
       next
     }
 
-    # Record exact per-site non-missing sample counts on sam_use
-    n_valid_per_site <- rowSums(is.finite(phospho_sub))
-    names(n_valid_per_site) <- rownames(phospho_sub)
+    # Record per-site paired non-missing sample counts
+    kept_site_ids    <- rownames(phospho_sub)
+    n_valid_per_site <- setNames(as.integer(rowSums(valid_mask)), kept_site_ids)
+    if (stratum == "TP53_interaction") {
+      n_mut_per_site <- setNames(as.integer(rowSums(valid_mask[, mut_cols, drop = FALSE])), kept_site_ids)
+      n_wt_per_site  <- setNames(as.integer(rowSums(valid_mask[, wt_cols,  drop = FALSE])), kept_site_ids)
+      n_eff_per_site <- setNames(
+        4 * as.numeric(n_mut_per_site) * as.numeric(n_wt_per_site) /
+          (as.numeric(n_mut_per_site) + as.numeric(n_wt_per_site)),
+        kept_site_ids
+      )
+    } else {
+      n_mut_per_site <- setNames(rep(NA_integer_, length(kept_site_ids)), kept_site_ids)
+      n_wt_per_site  <- setNames(rep(NA_integer_, length(kept_site_ids)), kept_site_ids)
+      n_eff_per_site <- setNames(as.numeric(n_valid_per_site), kept_site_ids)
+    }
 
-    # Build design data.frame
+    # Build base design data.frame (host_protein added per site)
     design_df <- data.frame(
       csn_abundance = pred_sub,
       row.names     = sam_use,
@@ -1002,22 +1191,6 @@ run_limma_dps_one_dataset <- function(
     if (is_resid_predictor) {
       csn_sub <- csn_score_vec[sam_use]
       design_df$csn_score_cov <- csn_sub
-
-      r_sub_csn <- suppressWarnings(stats::cor(pred_sub, csn_sub))
-      vif_val   <- if (is.finite(r_sub_csn) && abs(r_sub_csn) < 1) {
-        1 / (1 - r_sub_csn^2)
-      } else {
-        Inf
-      }
-      vif_records[[pred_name]] <- data.frame(
-        dataset          = ds_id,
-        stratum          = stratum,
-        predictor        = pred_name,
-        n_samples        = length(sam_use),
-        cor_with_CSN     = round(r_sub_csn, 4),
-        vif_bivariate    = round(vif_val, 3),
-        stringsAsFactors = FALSE
-      )
     }
 
     if (stratum == "TP53_interaction") {
@@ -1039,9 +1212,7 @@ run_limma_dps_one_dataset <- function(
       }
     }
 
-    # Construct model formula dynamically
-    # Note: for resid_* in TP53_interaction, include csn_score_cov * TP53_status
-    # to prevent omitted-interaction confounding (Keller, 2014).
+    # Build model formula (include csn_score_cov * TP53_status for resid_* interactions)
     if (stratum == "TP53_interaction") {
       form_str <- if (is_resid_predictor) {
         "~ csn_abundance * TP53_status + csn_score_cov * TP53_status"
@@ -1061,34 +1232,29 @@ run_limma_dps_one_dataset <- function(
 
     design_mat <- stats::model.matrix(stats::as.formula(form_str), data = design_df)
 
-    # Check design matrix rank deficiency (preserve non-collinear column order)
+    # Check base design rank deficiency
     qr_design <- qr(design_mat)
     if (qr_design$rank < ncol(design_mat)) {
       message(sprintf(
-        "  [%s|%s | %s] Warning: design matrix rank-deficient (%d / %d cols); dropping dependent columns",
+        "  [%s|%s | %s] Warning: base design matrix rank-deficient (%d / %d cols); dropping dependent columns",
         ds_id, stratum, pred_name, qr_design$rank, ncol(design_mat)
       ))
       keep_cols  <- sort(qr_design$pivot[seq_len(qr_design$rank)])
       design_mat <- design_mat[, keep_cols, drop = FALSE]
     }
 
-    if (nrow(design_mat) - ncol(design_mat) < 3L) {
-      message(sprintf("  [%s|%s | %s] Residual df < 3 (%d samples, %d params), skip",
-                      ds_id, stratum, pred_name, nrow(design_mat), ncol(design_mat)))
+    # Require sufficient residual df after adding host_protein
+    if (nrow(design_mat) - (ncol(design_mat) + 1L) < 3L) {
+      message(sprintf("  [%s|%s | %s] Residual df < 3 (%d samples, %d params incl. host_protein), skip",
+                      ds_id, stratum, pred_name, nrow(design_mat), ncol(design_mat) + 1L))
       next
     }
-
-    message(sprintf("  [%s|%s | %s] Formula: %s", ds_id, stratum, pred_name, form_str))
-
-    # Fit linear model and empirical Bayes moderation (intensity trend + robust)
-    fit <- limma::lmFit(phospho_sub, design_mat)
-    fit <- limma::eBayes(fit, trend = TRUE, robust = TRUE)
 
     # Identify target coefficient
     if (stratum == "TP53_interaction") {
       coef_match <- grep(
         "^csn_abundance:TP53_status|^TP53_status[^:]*:csn_abundance$",
-        colnames(fit$coefficients),
+        colnames(design_mat),
         value = TRUE
       )
       coef_name <- if (length(coef_match) > 0L) coef_match[1] else "MISSING_INTERACTION"
@@ -1096,36 +1262,57 @@ run_limma_dps_one_dataset <- function(
       coef_name <- "csn_abundance"
     }
 
-    if (!(coef_name %in% colnames(fit$coefficients))) {
+    if (!(coef_name %in% colnames(design_mat))) {
       message(sprintf("  [%s|%s | %s] Target coefficient '%s' not estimable, skip",
                       ds_id, stratum, pred_name, coef_name))
       next
     }
 
-    tt <- limma::topTable(
-      fit,
-      coef          = coef_name,
-      number        = Inf,
-      sort.by       = "none",
-      adjust.method = "BH"
-    )
-
-    # Drop any phosphosite whose target coefficient could not be estimated
-    estimable <- is.finite(tt$logFC) & is.finite(tt$t) & is.finite(tt$P.Value)
-    n_unest   <- sum(!estimable)
-    if (n_unest > 0L) {
-      message(sprintf("  [%s|%s | %s] Dropped %d phosphosite(s) with non-estimable coefficient",
-                      ds_id, stratum, pred_name, n_unest))
-      tt <- tt[estimable, , drop = FALSE]
+    # Log bivariate AND centered multivariable target-coefficient VIF diagnostics
+    if (is_resid_predictor) {
+      r_sub_csn <- suppressWarnings(stats::cor(pred_sub, csn_sub))
+      vif_biv   <- if (is.finite(r_sub_csn) && abs(r_sub_csn) < 1) 1 / (1 - r_sub_csn^2) else Inf
+      vif_mv    <- compute_target_vif(design_df, form_str, coef_name, center_continuous = TRUE)
+      vif_records[[pred_name]] <- data.frame(
+        dataset                    = ds_id,
+        stratum                    = stratum,
+        predictor                  = pred_name,
+        target_coef                = coef_name,
+        n_samples                  = length(sam_use),
+        cor_with_CSN               = round(r_sub_csn, 4),
+        vif_bivariate              = round(vif_biv, 3),
+        vif_multivariable_centered = round(vif_mv, 3),
+        high_collinearity_gt10     = is.infinite(vif_mv) || (is.finite(vif_mv) && vif_mv > 10),
+        stringsAsFactors           = FALSE
+      )
     }
 
-    if (nrow(tt) == 0L) {
-      message(sprintf("  [%s|%s | %s] No estimable phosphosites, skip",
+    message(sprintf("  [%s|%s | %s] Model Formula: log2(phospho) %s + host_protein",
+                    ds_id, stratum, pred_name, form_str))
+
+    # Fit per-site linear regression with squeezeVar
+    tt <- fit_persite_lm_squeezevar(
+      phospho_sub  = phospho_sub,
+      prot_sub_all = prot_sub_all,
+      prot_idx_sub = prot_idx_sub,
+      valid_mask   = valid_mask,
+      design_mat   = design_mat,
+      coef_name    = coef_name
+    )
+
+    if (is.null(tt) || nrow(tt) == 0L) {
+      message(sprintf("  [%s|%s | %s] No estimable phosphosites after per-site linear model + squeezeVar, skip",
                       ds_id, stratum, pred_name))
       next
     }
 
-    matched_ids <- rownames(tt)
+    n_unest <- nrow(phospho_sub) - nrow(tt)
+    if (n_unest > 0L) {
+      message(sprintf("  [%s|%s | %s] Dropped %d phosphosite(s) with zero variance or non-estimable coefficient",
+                      ds_id, stratum, pred_name, n_unest))
+    }
+
+    matched_ids <- tt$phospho_site_id
     annot_idx   <- match(matched_ids, site_annot_dt$phospho_site_id)
 
     matched_gene_ids   <- site_annot_dt$ensembl_gene_id[annot_idx]
@@ -1134,79 +1321,82 @@ run_limma_dps_one_dataset <- function(
     matched_site_lbl   <- site_annot_dt$phospho_site[annot_idx]
     matched_flanking   <- site_annot_dt$flanking_15mer[annot_idx]
 
-    # Flag is_predictor:
-    #   - Individual subunit: phosphosites on the predictor subunit itself
-    #     (y = P_sub - X_sub regressed on X_sub -> mathematical coupling)
-    #   - CSN_SCORE & resid_*: phosphosites on ALL CSN subunits because all
-    #     CSN subunits contribute to CSN_SCORE / csn_score_cov.
-    if (pred_name == "CSN_SCORE" || is_resid_predictor) {
-      is_pred_flag <- (matched_gene_base %in% all_csn_ensembl_base)
-    } else {
-      pred_ens_base <- sub("\\.[0-9]+$", "", prot_ensembl_ids_raw[csn_row_map[[base_sub]]])
-      is_pred_flag  <- (matched_gene_base == pred_ens_base)
-    }
+    # Flag CSN subunit phosphosites (BH_FDR = NA; excluded from target FDR and PTM-SEA)
+    is_pred_flag <- (matched_gene_base %in% all_csn_ensembl_base)
 
-    # Compute BH FDR strictly across non-predictor target phosphosites
+    # Compute BH FDR across non-predictor target phosphosites
     bh_fdr_vec <- rep(NA_real_, nrow(tt))
     target_idx <- which(!is_pred_flag)
     if (length(target_idx) > 0L) {
-      bh_fdr_vec[target_idx] <- stats::p.adjust(tt$P.Value[target_idx], method = "BH")
+      bh_fdr_vec[target_idx] <- stats::p.adjust(tt$p_value[target_idx], method = "BH")
     }
 
-    df_res_vec <- fit$df.residual
-    names(df_res_vec) <- rownames(fit$coefficients)
-
     result_df <- data.frame(
-      dataset           = ds_id,
-      stratum           = stratum,
-      csn_subunit       = pred_name,
-      phospho_site_id   = matched_ids,
-      ensembl_gene_id   = matched_gene_ids,
-      ensembl_gene_base = matched_gene_base,
-      gene_symbol       = matched_symbols,
-      phospho_site      = matched_site_lbl,
-      flanking_15mer    = matched_flanking,
-      logFC             = tt$logFC,
-      AveExpr           = tt$AveExpr,
-      t_statistic       = tt$t,
-      p_value           = tt$P.Value,
-      BH_FDR            = bh_fdr_vec,
-      B_statistic       = tt$B,
-      n_samples         = as.integer(n_valid_per_site[matched_ids]),
-      n_samples_total   = as.integer(length(sam_use)),
-      df_residual       = as.numeric(df_res_vec[matched_ids]),
-      is_predictor      = is_pred_flag,
-      stringsAsFactors  = FALSE,
-      check.names       = FALSE
+      dataset              = ds_id,
+      stratum              = stratum,
+      csn_subunit          = pred_name,
+      phospho_site_id      = matched_ids,
+      ensembl_gene_id      = matched_gene_ids,
+      ensembl_gene_base    = matched_gene_base,
+      gene_symbol          = matched_symbols,
+      phospho_site         = matched_site_lbl,
+      flanking_15mer       = matched_flanking,
+      logFC                = tt$logFC,
+      AveExpr              = tt$AveExpr,
+      t_statistic          = tt$t_statistic,
+      p_value              = tt$p_value,
+      BH_FDR               = bh_fdr_vec,
+      B_statistic          = tt$B_statistic,
+      host_protein_beta    = tt$host_protein_beta,
+      host_protein_p_value = tt$host_protein_p_value,
+      n_samples            = as.integer(n_valid_per_site[matched_ids]),
+      n_samples_MUT        = as.integer(n_mut_per_site[matched_ids]),
+      n_samples_WT         = as.integer(n_wt_per_site[matched_ids]),
+      n_samples_eff        = as.numeric(n_eff_per_site[matched_ids]),
+      n_samples_total      = as.integer(length(sam_use)),
+      n_samples_MUT_total  = n_mut_total,
+      n_samples_WT_total   = n_wt_total,
+      n_samples_eff_total  = n_eff_total,
+      df_residual          = tt$df_residual,
+      df_prior             = tt$df_prior,
+      df_total             = tt$df_total,
+      s2_post              = tt$s2_post,
+      is_predictor         = is_pred_flag,
+      stringsAsFactors     = FALSE,
+      check.names          = FALSE
     )
 
     result_df <- result_df[order(result_df$p_value), ]
     rownames(result_df) <- NULL
 
-    n_tested  <- sum(!result_df$is_predictor)
-    n_sig_005 <- sum(!result_df$is_predictor & result_df$BH_FDR < 0.05, na.rm = TRUE)
-    n_sig_010 <- sum(!result_df$is_predictor & result_df$BH_FDR < 0.10, na.rm = TRUE)
-    n_sig_025 <- sum(!result_df$is_predictor & result_df$BH_FDR < 0.25, na.rm = TRUE)
-    n_up_005  <- sum(!result_df$is_predictor & result_df$BH_FDR < 0.05 & result_df$logFC > 0, na.rm = TRUE)
-    n_dn_005  <- sum(!result_df$is_predictor & result_df$BH_FDR < 0.05 & result_df$logFC < 0, na.rm = TRUE)
+    n_tested         <- sum(!result_df$is_predictor)
+    n_sig_005        <- sum(!result_df$is_predictor & result_df$BH_FDR < 0.05, na.rm = TRUE)
+    n_sig_010        <- sum(!result_df$is_predictor & result_df$BH_FDR < 0.10, na.rm = TRUE)
+    n_sig_025        <- sum(!result_df$is_predictor & result_df$BH_FDR < 0.25, na.rm = TRUE)
+    n_up_005         <- sum(!result_df$is_predictor & result_df$BH_FDR < 0.05 & result_df$logFC > 0, na.rm = TRUE)
+    n_dn_005         <- sum(!result_df$is_predictor & result_df$BH_FDR < 0.05 & result_df$logFC < 0, na.rm = TRUE)
+    med_host_beta    <- stats::median(result_df$host_protein_beta[!result_df$is_predictor], na.rm = TRUE)
 
     message(sprintf(
-      "  [%s|%s | %s] Tested (non-predictor): %d | BH FDR < 0.05: %d (up=%d, down=%d) | < 0.10: %d | < 0.25: %d",
-      ds_id, stratum, pred_name, n_tested, n_sig_005, n_up_005, n_dn_005, n_sig_010, n_sig_025
+      "  [%s|%s | %s] Tested (non-predictor): %d | med beta_host=%.3f | BH FDR < 0.05: %d (up=%d, down=%d) | < 0.10: %d | < 0.25: %d",
+      ds_id, stratum, pred_name, n_tested, med_host_beta,
+      n_sig_005, n_up_005, n_dn_005, n_sig_010, n_sig_025
     ))
 
     summary_records[[pred_name]] <- data.frame(
-      dataset         = ds_id,
-      stratum         = stratum,
-      csn_subunit     = pred_name,
-      n_sites_tested  = as.integer(n_tested),
-      median_n_valid  = stats::median(result_df$n_samples[!result_df$is_predictor], na.rm = TRUE),
-      n_samples       = as.integer(length(sam_use)),
-      n_sig_FDR_0.05  = as.integer(n_sig_005),
-      n_sig_FDR_0.10  = as.integer(n_sig_010),
-      n_sig_FDR_0.25  = as.integer(n_sig_025),
-      n_up_FDR_0.05   = as.integer(n_up_005),
-      n_down_FDR_0.05 = as.integer(n_dn_005),
+      dataset          = ds_id,
+      stratum          = stratum,
+      csn_subunit      = pred_name,
+      n_sites_tested   = as.integer(n_tested),
+      median_n_valid   = stats::median(result_df$n_samples[!result_df$is_predictor], na.rm = TRUE),
+      n_samples        = as.integer(length(sam_use)),
+      n_samples_eff    = round(n_eff_total, 2),
+      median_host_beta = round(med_host_beta, 4),
+      n_sig_FDR_0.05   = as.integer(n_sig_005),
+      n_sig_FDR_0.10   = as.integer(n_sig_010),
+      n_sig_FDR_0.25   = as.integer(n_sig_025),
+      n_up_FDR_0.05    = as.integer(n_up_005),
+      n_down_FDR_0.05  = as.integer(n_dn_005),
       stringsAsFactors = FALSE
     )
 
@@ -1270,12 +1460,12 @@ all_imp_logs  <- list()
 
 if (RE_RUN_MAIN_ANALYSIS) {
   message("\n============================================================")
-  message("  CSN Subunits Phosphoprotein Abundance Limma DPS Pipeline")
+  message("  CSN Subunits Phosphoprotein Abundance Per-Site Linear Model + squeezeVar DPS Pipeline")
   message("  Project root : ", BASE_DIR)
   message("  Output root  : ", OUT_ROOT)
-  message("  Outcome      : log2(phosphosite) - log2(host protein)")
-  message("  eBayes mode  : trend = TRUE, robust = TRUE")
-  message("  Covariates   : Sex, Age, Tumor Purity (WES_purity)")
+  message("  Model        : Per-site linear model: log2(phosphosite) ~ predictor + host_protein + covariates")
+  message("  Moderation   : limma::squeezeVar(covariate = raw_phospho_AveExpr, robust = TRUE)")
+  message("  Covariates   : Host protein (per-site), Sex, Age, Tumor Purity (WES_purity)")
   message("  Stratification: TP53 somatic mutation status")
   message("  FDR method   : Benjamini-Hochberg (non-predictor sites)")
   message("============================================================\n")
@@ -1353,18 +1543,22 @@ if (RE_RUN_MAIN_ANALYSIS) {
       dt <- data.table::fread(sf)
       dt_np <- dt[is.na(is_predictor) | !as.logical(is_predictor)]
       n_tot <- if ("n_samples_total" %in% names(dt)) as.integer(dt$n_samples_total[1]) else as.integer(max(dt$n_samples, na.rm = TRUE))
+      n_eff_tot <- if ("n_samples_eff_total" %in% names(dt)) round(as.numeric(dt$n_samples_eff_total[1]), 2) else as.numeric(n_tot)
+      med_hb <- if ("host_protein_beta" %in% names(dt_np)) round(stats::median(dt_np$host_protein_beta, na.rm = TRUE), 4) else NA_real_
       all_summaries[[sf]] <- data.frame(
-        dataset         = as.character(dt$dataset[1]),
-        stratum         = as.character(dt$stratum[1]),
-        csn_subunit     = as.character(dt$csn_subunit[1]),
-        n_sites_tested  = as.integer(sum(is.finite(dt_np$p_value))),
-        median_n_valid  = stats::median(dt_np$n_samples, na.rm = TRUE),
-        n_samples       = n_tot,
-        n_sig_FDR_0.05  = as.integer(sum(dt_np$BH_FDR < 0.05, na.rm = TRUE)),
-        n_sig_FDR_0.10  = as.integer(sum(dt_np$BH_FDR < 0.10, na.rm = TRUE)),
-        n_sig_FDR_0.25  = as.integer(sum(dt_np$BH_FDR < 0.25, na.rm = TRUE)),
-        n_up_FDR_0.05   = as.integer(sum(dt_np$BH_FDR < 0.05 & dt_np$logFC > 0, na.rm = TRUE)),
-        n_down_FDR_0.05 = as.integer(sum(dt_np$BH_FDR < 0.05 & dt_np$logFC < 0, na.rm = TRUE)),
+        dataset          = as.character(dt$dataset[1]),
+        stratum          = as.character(dt$stratum[1]),
+        csn_subunit      = as.character(dt$csn_subunit[1]),
+        n_sites_tested   = as.integer(sum(is.finite(dt_np$p_value))),
+        median_n_valid   = stats::median(dt_np$n_samples, na.rm = TRUE),
+        n_samples        = n_tot,
+        n_samples_eff    = n_eff_tot,
+        median_host_beta = med_hb,
+        n_sig_FDR_0.05   = as.integer(sum(dt_np$BH_FDR < 0.05, na.rm = TRUE)),
+        n_sig_FDR_0.10   = as.integer(sum(dt_np$BH_FDR < 0.10, na.rm = TRUE)),
+        n_sig_FDR_0.25   = as.integer(sum(dt_np$BH_FDR < 0.25, na.rm = TRUE)),
+        n_up_FDR_0.05    = as.integer(sum(dt_np$BH_FDR < 0.05 & dt_np$logFC > 0, na.rm = TRUE)),
+        n_down_FDR_0.05  = as.integer(sum(dt_np$BH_FDR < 0.05 & dt_np$logFC < 0, na.rm = TRUE)),
         stringsAsFactors = FALSE
       )
       if (EXPORT_PER_STRATUM_COMBINED || EXPORT_GRAND_COMBINED) {
@@ -1426,7 +1620,7 @@ if (length(all_summaries) > 0L) {
   print(summary_df, row.names = FALSE)
 }
 
-# Save combined covariate imputation log strictly from in-memory run results
+# Save combined covariate imputation log
 if (length(all_imp_logs) > 0L) {
   combined_imp <- data.table::rbindlist(all_imp_logs, use.names = TRUE, fill = TRUE)
   imp_combined_file <- file.path(OUT_ROOT, "ALL_datasets_ALL_strata_covariate_imputation_log.csv")
@@ -1461,7 +1655,7 @@ writeLines(
     paste("Project root:", BASE_DIR),
     paste("Output directory:", OUT_ROOT),
     sprintf(
-      "Parameters: eBayes(trend=TRUE, robust=TRUE) | MIN_SAMPLES_PER_PREDICTOR=%d | MIN_SAMPLES_PER_ARM=%d | MIN_SAMPLES_PER_SITE=%d | MIN_NONMISSING_PROP=%.2f | MIN_SITE_SAMPLES_PER_ARM=%d",
+      "Parameters: Per-site linear model (host_protein covariate) + limma::squeezeVar(covariate=raw_phospho_AveExpr, robust=TRUE) | MIN_SAMPLES_PER_PREDICTOR=%d | MIN_SAMPLES_PER_ARM=%d | MIN_SAMPLES_PER_SITE=%d | MIN_NONMISSING_PROP=%.2f | MIN_SITE_SAMPLES_PER_ARM=%d",
       MIN_SAMPLES_PER_PREDICTOR, MIN_SAMPLES_PER_ARM, MIN_SAMPLES_PER_SITE,
       MIN_NONMISSING_PROP, MIN_SITE_SAMPLES_PER_ARM
     ),

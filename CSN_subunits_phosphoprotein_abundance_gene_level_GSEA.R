@@ -1,43 +1,9 @@
 ################################################################################
-# CSN Subunits Phosphoprotein Abundance Gene-Level Preranked GSEA Pipeline
-# (fgsea on Median Site Moderated t-Statistics)
+# CSN Subunits Phosphoprotein Gene-Level Preranked GSEA (fgsea)
 #
-# Description:
-#   For each CPTAC cohort, TP53 stratum, and CSN predictor (individual subunits,
-#   CSN_SCORE, and resid_*), collapse protein-normalized phosphosite moderated
-#   t-statistics from CSN_subunits_phosphoprotein_abundance_limma_DPS.R to the
-#   gene level using the per-gene median moderated t-statistic, then perform
-#   preranked Gene Set Enrichment Analysis (GSEA) against MSigDB collections.
-#
-# Methodological Specifications:
-#   1. Exploratory gene-level phosphoproteome collapse:
-#      Rows flagged `is_predictor == TRUE` and unmapped Ensembl IDs are
-#      excluded. Remaining phosphosites are summarized per HGNC gene symbol by
-#      taking the median moderated t-statistic across all quantified sites on
-#      the host protein (`collapse_method = "median_t"`). This provides a
-#      robust gene-centric pathway summary complementary to site-specific
-#      PTM-SEA (CSN_subunits_phosphoprotein_abundance_GSEA.R). Note that
-#      opposing regulatory phosphorylation events on the same protein may
-#      partially cancel under median aggregation; site-resolved signaling
-#      inferences should rely primarily on PTM-SEA.
-#   2. Deterministic multilevel GSEA (fgsea):
-#      Executed via fgsea::fgsea() with scoreType = "std", nPermSimple = 10000,
-#      eps = 0 (adaptive multilevel splitting without arbitrary p-value floor
-#      for downstream Stouffer meta-analysis), and deterministic serial
-#      BiocParallel RNG seeding (SerialParam(RNGseed = GSEA_SEED)).
-#   3. Downstream meta-analysis compatibility:
-#      Propagates cohort predictor sample size (`n_samples`) into all outputs
-#      so CSN_subunits_phosphoprotein_abundance_gene_level_GSEA_meta.R performs
-#      exact sample-size-weighted Liptak-Stouffer meta-analysis.
-#   4. MSigDB compatibility:
-#      Supports both msigdbr >= 10.0.0 (`collection` / `subcollection`) and
-#      msigdbr < 10.0.0 (`category` / `subcategory`).
-#
-# References:
-#   - Korotkevich G et al. (2021) Fast gene set enrichment analysis. bioRxiv
-#     doi:10.1101/060012.
-#   - Subramanian A et al. (2005) PNAS 102(43):15545-15550.
-#   - Ritchie ME et al. (2015) Nucleic Acids Res 43(7):e47.
+# Input : Per-cohort phosphosite moderated t-statistics from CSN_subunits_phosphoprotein_abundance_limma_DPS.R.
+# Method: Deduplicate exact-peptide isoform repeats, collapse to per-gene median moderated t, and run deterministic multilevel fgsea against MSigDB.
+# Output: Per-cohort and combined gene-level GSEA CSV tables with sample sizes.
 ################################################################################
 
 # ==============================================================================
@@ -127,12 +93,12 @@ DPS_ROOT <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_limma_DPS
 OUT_ROOT <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_gene_level_GSEA")
 dir.create(OUT_ROOT, showWarnings = FALSE, recursive = TRUE)
 
-# ---- 1a. User-configurable subset filters ------------------------------------
+# ---- 1a. Subset filters (NULL = all) -----------------------------------------
 DATASETS_TO_RUN <- NULL
 STRATA_TO_RUN   <- NULL
 SUBUNITS_TO_RUN <- NULL
 
-# ---- 1b. User-configurable MSigDB gene set collections -----------------------
+# ---- 1b. MSigDB gene set collections -----------------------------------------
 MSIGDB_COLLECTIONS <- list(
   list(collection = "H", subcollection = NULL, label = "Hallmark")
 )
@@ -140,7 +106,7 @@ MSIGDB_COLLECTIONS <- list(
 # ---- 1c. GSEA parameters -----------------------------------------------------
 GSEA_MIN_SIZE <- 15L    # minimum overlap size per gene set
 GSEA_MAX_SIZE <- 500L   # maximum overlap size per gene set
-GSEA_NPERM    <- 10000L # simple permutation count for multilevel fgsea
+GSEA_NPERM    <- 10000L # fgsea permutation count
 GSEA_SEED     <- 42L    # RNG seed for deterministic reproducibility
 GSEA_EPS      <- 0      # exact adaptive multilevel p-value boundary
 
@@ -294,7 +260,7 @@ run_fgsea_gene_level <- function(dps_filepath, ds_id, stratum, subunit,
 
   dps_df <- data.table::fread(dps_filepath, header = TRUE)
 
-  # Capture cohort-level sample size for downstream GSEA meta-analysis weighting
+  # Record sample size and effective N (for TP53_interaction)
   n_samples_cohort <- if ("n_samples_total" %in% names(dps_df)) {
     as.integer(dps_df$n_samples_total[1])
   } else if ("n_samples" %in% names(dps_df)) {
@@ -302,8 +268,29 @@ run_fgsea_gene_level <- function(dps_filepath, ds_id, stratum, subunit,
   } else {
     NA_integer_
   }
+  n_samples_mut_cohort <- if ("n_samples_MUT_total" %in% names(dps_df)) {
+    as.integer(dps_df$n_samples_MUT_total[1])
+  } else {
+    NA_integer_
+  }
+  n_samples_wt_cohort <- if ("n_samples_WT_total" %in% names(dps_df)) {
+    as.integer(dps_df$n_samples_WT_total[1])
+  } else {
+    NA_integer_
+  }
+  n_samples_eff_cohort <- if ("n_samples_eff_total" %in% names(dps_df) &&
+                              is.finite(dps_df$n_samples_eff_total[1])) {
+    as.numeric(dps_df$n_samples_eff_total[1])
+  } else if (stratum == "TP53_interaction" &&
+             is.finite(n_samples_mut_cohort) && is.finite(n_samples_wt_cohort) &&
+             (n_samples_mut_cohort + n_samples_wt_cohort) > 0) {
+    4 * as.numeric(n_samples_mut_cohort) * as.numeric(n_samples_wt_cohort) /
+      (as.numeric(n_samples_mut_cohort) + as.numeric(n_samples_wt_cohort))
+  } else {
+    as.numeric(n_samples_cohort)
+  }
 
-  # Exclude predictor-construct phosphosites
+  # Exclude predictor-construct phosphosites (all 10 co-complex CSN subunits)
   if ("is_predictor" %in% names(dps_df)) {
     dps_df <- dps_df[is.na(dps_df$is_predictor) | !as.logical(dps_df$is_predictor), ]
   }
@@ -328,18 +315,53 @@ run_fgsea_gene_level <- function(dps_filepath, ds_id, stratum, subunit,
     return(NULL)
   }
 
-  # Collapse phosphosites to gene level via per-gene median moderated t-statistic
+  n_sites_raw <- nrow(dps_df)
+
+  # Deduplicate identical-peptide isoform rows while retaining distinct repeat sites
+  flk_vec <- if ("flanking_15mer" %in% names(dps_df)) {
+    toupper(trimws(as.character(dps_df$flanking_15mer)))
+  } else if ("phospho_site_id" %in% names(dps_df)) {
+    pts <- data.table::tstrsplit(as.character(dps_df$phospho_site_id), "|", fixed = TRUE)
+    if (length(pts) >= 4L) toupper(trimws(as.character(pts[[4]]))) else rep(NA_character_, nrow(dps_df))
+  } else {
+    rep(NA_character_, nrow(dps_df))
+  }
+
+  if (any(!is.na(flk_vec) & nzchar(flk_vec))) {
+    n_obs_tok <- if ("n_samples" %in% names(dps_df)) as.character(dps_df$n_samples) else "NA"
+    ave_tok   <- if ("AveExpr" %in% names(dps_df)) sprintf("%.6f", as.numeric(dps_df$AveExpr)) else "NA"
+    site_id   <- if ("phospho_site_id" %in% names(dps_df)) as.character(dps_df$phospho_site_id) else as.character(seq_len(nrow(dps_df)))
+
+    ord_det <- order(dps_df$gene_symbol, flk_vec, site_id)
+    dps_df  <- dps_df[ord_det, ]
+    flk_vec <- flk_vec[ord_det]
+    n_obs_tok <- n_obs_tok[ord_det]
+    ave_tok   <- ave_tok[ord_det]
+
+    has_flk <- !is.na(flk_vec) & nzchar(flk_vec)
+    iso_key <- ifelse(
+      has_flk,
+      paste(dps_df$gene_symbol, flk_vec, n_obs_tok, ave_tok, sep = "||"),
+      paste0("__NOFLK__", seq_len(nrow(dps_df)))
+    )
+    dps_df <- dps_df[!duplicated(iso_key), ]
+  }
+
+  n_sites_total          <- nrow(dps_df)
+  n_isoform_dups_removed <- n_sites_raw - n_sites_total
+
+  # Collapse unique phosphosites to gene level by median moderated t-statistic
   gene_level <- dps_df[, .(
     t_median       = stats::median(as.numeric(t_statistic), na.rm = TRUE),
     n_phosphosites = .N
   ), by = .(gene_symbol)]
 
   gene_level <- gene_level[is.finite(t_median)]
+  gene_level <- gene_level[order(-t_median, gene_symbol)]
   n_genes_collapsed <- nrow(gene_level)
-  n_sites_total     <- nrow(dps_df)
 
-  message(sprintf("    Collapsed %d phosphosites -> %d genes (median t)",
-                  n_sites_total, n_genes_collapsed))
+  message(sprintf("    Collapsed %d unique phosphosites (%d isoform duplicates removed) -> %d genes (median t)",
+                  n_sites_total, n_isoform_dups_removed, n_genes_collapsed))
 
   if (n_genes_collapsed < 50L) {
     warning(sprintf("[%s|%s|%s] Only %d genes after collapse (need >= 50). Skip.",
@@ -348,7 +370,12 @@ run_fgsea_gene_level <- function(dps_filepath, ds_id, stratum, subunit,
   }
 
   ranks <- setNames(as.numeric(gene_level$t_median), as.character(gene_level$gene_symbol))
-  ranks <- sort(ranks, decreasing = TRUE)
+
+  n_ties <- sum(duplicated(ranks))
+  if (n_ties > 0L) {
+    message(sprintf("  [Note] %d exact tie(s) in gene-level median moderated t-statistics (%.2f%%)",
+                    n_ties, 100 * n_ties / length(ranks)))
+  }
 
   # Deterministic serial multilevel fgsea
   set.seed(seed)
@@ -368,24 +395,37 @@ run_fgsea_gene_level <- function(dps_filepath, ds_id, stratum, subunit,
     return(NULL)
   }
 
+  n_na_p <- sum(!is.finite(fgsea_res$pval))
+  if (n_na_p > 0L) {
+    message(sprintf("  [Warning] %d pathway(s) returned non-finite p-value from fgseaMultilevel",
+                    n_na_p))
+  }
+
   fgsea_res$leadingEdge <- vapply(
     fgsea_res$leadingEdge,
     function(x) paste(x, collapse = ";"),
     character(1)
   )
 
-  fgsea_res$dataset              <- ds_id
-  fgsea_res$stratum              <- stratum
-  fgsea_res$csn_subunit          <- subunit
-  fgsea_res$collection           <- coll_label
-  fgsea_res$n_samples            <- n_samples_cohort
-  fgsea_res$n_ranked_genes       <- length(ranks)
-  fgsea_res$n_phosphosites_total <- n_sites_total
-  fgsea_res$collapse_method      <- "median_t"
+  fgsea_res$dataset                <- ds_id
+  fgsea_res$stratum                <- stratum
+  fgsea_res$csn_subunit            <- subunit
+  fgsea_res$collection             <- coll_label
+  fgsea_res$n_samples              <- n_samples_cohort
+  fgsea_res$n_samples_MUT          <- n_samples_mut_cohort
+  fgsea_res$n_samples_WT           <- n_samples_wt_cohort
+  fgsea_res$n_samples_eff          <- n_samples_eff_cohort
+  fgsea_res$n_ranked_genes         <- length(ranks)
+  fgsea_res$n_phosphosites_raw     <- n_sites_raw
+  fgsea_res$n_phosphosites_total   <- n_sites_total
+  fgsea_res$n_isoform_dups_removed <- n_isoform_dups_removed
+  fgsea_res$collapse_method        <- "median_t"
 
   col_order <- c(
     "dataset", "stratum", "csn_subunit", "collection",
-    "n_samples", "n_ranked_genes", "n_phosphosites_total", "collapse_method",
+    "n_samples", "n_samples_MUT", "n_samples_WT", "n_samples_eff",
+    "n_ranked_genes", "n_phosphosites_raw", "n_phosphosites_total",
+    "n_isoform_dups_removed", "collapse_method",
     "pathway", "pval", "padj", "log2err", "ES", "NES", "size", "leadingEdge"
   )
   col_order <- col_order[col_order %in% names(fgsea_res)]
@@ -510,10 +550,13 @@ if (length(all_gsea_results) > 0L) {
   summary_df <- as.data.frame(grand_combined) %>%
     dplyr::group_by(dataset, stratum, csn_subunit, collection) %>%
     dplyr::summarise(
-      n_samples            = dplyr::first(n_samples),
-      n_ranked_genes       = dplyr::first(n_ranked_genes),
-      n_phosphosites_total = dplyr::first(n_phosphosites_total),
-      collapse_method      = dplyr::first(collapse_method),
+      n_samples              = dplyr::first(n_samples),
+      n_samples_eff          = dplyr::first(n_samples_eff),
+      n_ranked_genes         = dplyr::first(n_ranked_genes),
+      n_phosphosites_raw     = dplyr::first(n_phosphosites_raw),
+      n_phosphosites_total   = dplyr::first(n_phosphosites_total),
+      n_isoform_dups_removed = dplyr::first(n_isoform_dups_removed),
+      collapse_method        = dplyr::first(collapse_method),
       n_pathways_tested    = dplyr::n(),
       n_sig_FDR_0.05       = sum(padj < 0.05, na.rm = TRUE),
       n_sig_FDR_0.10       = sum(padj < 0.10, na.rm = TRUE),

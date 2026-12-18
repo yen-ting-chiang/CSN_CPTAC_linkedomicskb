@@ -1,38 +1,9 @@
 ################################################################################
-# CSN Subunits Protein Abundance vs Cell Type Correlation Single-Dataset Heatmaps
+# CSN Subunits vs Cell-Type Single-Cohort Heatmaps
 #
-# Description:
-#   Generate publication-quality per-cohort heatmaps of covariate-adjusted
-#   partial Pearson correlations across CSN predictors (CSN_SCORE, individual
-#   subunits, and CSN_SCORE-adjusted resid_* predictors) for each CPTAC cohort,
-#   TP53 stratum, and deconvolution platform (CIBERSORT, ESTIMATE, xCell),
-#   consuming outputs from CSN_subunits_protein_abundance_cell_type_correlation.R.
-#
-# Visualization Specifications:
-#   - Tile fill: partial Pearson correlation (pearson_r), symmetric diverging
-#     color scale centered at 0.
-#   - Significance marker (*): black asterisk where BH_FDR < 0.05.
-#   - x-axis: canonical CSN predictor ordering with automatic visual gaps
-#     between CSN_SCORE, individual subunits, and resid_* blocks (robust to any
-#     missing subunit, e.g., COPS9 in COAD/PDAC).
-#   - y-axis: cell types ordered top-to-bottom by CSN_SCORE's pearson_r
-#     descending (retaining any cell types absent from CSN_SCORE at the bottom).
-#   - Cross-stratum alignment: for TP53_MUT and TP53_WT, also generates an
-#     "_ordered" heatmap with y-axis ordering locked to the same cohort's
-#     TP53_all panel (preserving exact row alignment with untested cells shown
-#     in grey88).
-#   - Dual output formats: 600 DPI LZW-compressed TIFF + editable vector PDF,
-#     accompanied by long-format (*_data.csv) and wide Source Data (*_wide.csv).
-#
-# Output structure:
-#   CSN_subunits_protein_abundance_cell_type_correlation_single_dataset_heatmap/
-#     {TP53_all, TP53_MUT, TP53_WT}/
-#       {CIBERSORT, ESTIMATE, xCell}/
-#         {dataset}_{stratum}_{prefix}_single_dataset_correlation_heatmap.{tiff,pdf}
-#         {dataset}_{stratum}_{prefix}_single_dataset_correlation_heatmap_data.csv
-#         {dataset}_{stratum}_{prefix}_single_dataset_correlation_heatmap_wide.csv
-#         (plus *_ordered.{tiff,pdf,_data.csv,_wide.csv} for TP53_MUT and TP53_WT)
-#     sessionInfo.txt
+# Input : Per-cohort partial correlation outputs from CSN_subunits_protein_abundance_cell_type_correlation.R (PurityAdj and NoPurity).
+# Method: Render per-cohort 1:1 partial Pearson r heatmaps (all, subunits_only, resid_only) with shared scales and grey NA tiles.
+# Output: 600 DPI TIFF, vector PDF, and source CSV files.
 ################################################################################
 
 # ==============================================================================
@@ -127,77 +98,58 @@ HM_PALETTES <- list(
   BLUE_RED_CRIMSON  = c(neg = "#0B3C5D", mid = "#FAFAFA", pos = "#B80C09")
 )
 
-# Canonical x-axis predictor ordering (identical to meta heatmaps)
-PRED_ORDER_ALL <- c(
-  "CSN_SCORE",
-  "GPS1", "COPS2", "COPS3", "COPS4", "COPS5", "COPS6",
-  "COPS7A", "COPS7B", "COPS8", "COPS9",
-  "resid_GPS1", "resid_COPS2", "resid_COPS3", "resid_COPS4",
-  "resid_COPS5", "resid_COPS6", "resid_COPS7A", "resid_COPS7B",
-  "resid_COPS8", "resid_COPS9"
+# Canonical x-axis predictor ordering and the 3 exported heatmap variants
+SUBUNIT_NAMES <- c(
+  "GPS1", "COPS2", "COPS3", "COPS4", "COPS5",
+  "COPS6", "COPS7A", "COPS7B", "COPS8", "COPS9"
+)
+RESID_NAMES <- paste0("resid_", SUBUNIT_NAMES)
+
+PRED_ORDER_ALL      <- c("CSN_SCORE", SUBUNIT_NAMES, RESID_NAMES)
+PRED_ORDER_SUBUNITS <- c("CSN_SCORE", SUBUNIT_NAMES)
+PRED_ORDER_RESID    <- c("CSN_SCORE", RESID_NAMES)
+
+PRED_VARIANTS <- list(
+  all = list(
+    suffix = "",
+    label  = NULL,
+    preds  = PRED_ORDER_ALL
+  ),
+  subunits_only = list(
+    suffix = "_subunits_only",
+    label  = "CSN_SCORE & Subunits",
+    preds  = PRED_ORDER_SUBUNITS
+  ),
+  resid_only = list(
+    suffix = "_resid_only",
+    label  = "CSN_SCORE & Residual Subunits",
+    preds  = PRED_ORDER_RESID
+  )
 )
 
 # Output settings: both 600 DPI raster TIFF and editable vector PDF
 OUT_FORMATS <- c("TIFF", "PDF")
 OUT_DPI     <- 600L
 
-# ==============================================================================
-# Section 2: Discover and Load Single-Dataset Correlation Result Files
-# ==============================================================================
+# Plot generation toggles
+RUN_FULL_PREFIX_PLOTS <- TRUE  # plot all prefixes
+RUN_CUSTOM_COMBOS     <- TRUE  # Set FALSE to skip CELL_TYPE_COMBOS
 
-message("\n============================================================")
-message("  CSN Subunits Protein Abundance vs Cell Type Single-Dataset Heatmaps")
-message("  Project root : ", BASE_DIR)
-message("  Input dir    : ", INPUT_DIR)
-message("  Output dir   : ", OUT_ROOT)
-message("  Formats      : ", paste(OUT_FORMATS, collapse = ", "))
-message("============================================================\n")
+# Covariate adjustment modes mirrored from upstream cell_type_correlation.R
+COVARIATE_MODES  <- c("PurityAdj", "NoPurity")
+NO_PURITY_SUBDIR <- "NoPurity_SexAge_only"
 
-all_files <- list.files(
-  INPUT_DIR,
-  pattern    = "_correlation_predictor_.*\\.csv$",
-  recursive  = TRUE,
-  full.names = TRUE
-)
-all_files <- all_files[!grepl("^ALL_", basename(all_files))]
-all_files <- all_files[!grepl("TP53_MUT_vs_WT_diff", all_files, fixed = TRUE)]
+# Minimum symmetric |r| color-scale floor
+MIN_COLOR_LIMIT_R <- 0.40
 
-if (length(all_files) == 0L) {
-  stop(
-    "No per-cohort correlation result files found in: ", INPUT_DIR,
-    "\nPlease run CSN_subunits_protein_abundance_cell_type_correlation.R first.",
-    call. = FALSE
-  )
-}
-
-message(sprintf("Found %d per-cohort result files. Loading ...", length(all_files)))
-dt_list <- lapply(all_files, data.table::fread)
-full_dt <- data.table::rbindlist(dt_list, use.names = TRUE, fill = TRUE)
-
-req_cols <- c("dataset", "stratum", "prefix", "predictor",
-              "cell_type", "pearson_r", "BH_FDR")
-missing_cols <- setdiff(req_cols, names(full_dt))
-if (length(missing_cols) > 0L) {
-  stop("Missing required column(s): ", paste(missing_cols, collapse = ", "), call. = FALSE)
-}
-
-full_dt[, `:=`(
-  pearson_r = as.numeric(pearson_r),
-  BH_FDR    = as.numeric(BH_FDR)
-)]
-full_dt <- unique(full_dt, by = c("dataset", "stratum", "prefix", "predictor", "cell_type"))
-
-message(sprintf("Total unique records loaded : %d", nrow(full_dt)))
-message(sprintf("Datasets found              : %s", paste(sort(unique(full_dt$dataset)), collapse = ", ")))
-message(sprintf("Strata found                : %s", paste(sort(unique(full_dt$stratum)), collapse = ", ")))
-message(sprintf("Prefixes found              : %s\n", paste(sort(unique(full_dt$prefix)), collapse = ", ")))
+# Optional curated cell-type subsets (top-to-bottom y-axis order)
+CELL_TYPE_COMBOS <- list()
 
 # ==============================================================================
-# Section 3: Heatmap Helper Functions
+# Section 2: Heatmap Helper Functions
 # ==============================================================================
 
-#' Compute x-axis positions with visual gaps between CSN_SCORE, individual
-#' subunits, and resid_* blocks (robust to any missing subunit)
+#' Compute x-axis positions with gaps between predictor blocks
 compute_block_xpos <- function(present_preds, gap = 0.4) {
   block_of <- function(p) {
     if (p == "CSN_SCORE") return(1L)
@@ -220,8 +172,7 @@ compute_block_xpos <- function(present_preds, gap = 0.4) {
   pos_map
 }
 
-#' Compute deterministic y-axis cell-type ordering (descending by CSN_SCORE pearson_r)
-#' Retains any cell types absent from CSN_SCORE at the bottom so no data are dropped
+#' Order cell types descending by CSN_SCORE pearson_r
 compute_y_order <- function(sub_dt, pred_order = PRED_ORDER_ALL) {
   present_preds <- intersect(pred_order, unique(sub_dt$predictor))
   if (length(present_preds) == 0L) return(character(0))
@@ -296,7 +247,7 @@ save_heatmap_files <- function(g, out_dir, base_bn, width, height,
   any_ok
 }
 
-#' Build wide-format publication Source Data table (cell_type x predictors)
+#' Build wide-format Source Data table (cell_type x predictors)
 build_wide_source_data <- function(plot_dt, y_order, present_preds) {
   sub <- data.table::copy(plot_dt[cell_type %in% y_order & predictor %in% present_preds])
   sub <- unique(sub, by = c("cell_type", "predictor"))
@@ -334,12 +285,16 @@ plot_correlation_single_dataset_heatmap <- function(
     stratum,
     prefix,
     out_dir,
-    y_order_override = NULL,
-    file_suffix      = "",
-    palette          = HM_PALETTES[[HM_COLORSET]],
-    pred_order       = PRED_ORDER_ALL,
-    out_formats      = OUT_FORMATS,
-    dpi              = OUT_DPI
+    y_order_override     = NULL,
+    file_suffix          = "",
+    title_override       = NULL,
+    base_name_prefix     = NULL,
+    color_limit_override = NULL,
+    covariate_label      = "Covariates: Sex, Age, WES_purity",
+    palette              = HM_PALETTES[[HM_COLORSET]],
+    pred_order           = PRED_ORDER_ALL,
+    out_formats          = OUT_FORMATS,
+    dpi                  = OUT_DPI
 ) {
   log_tag <- sprintf("[%s|%s|%s%s]", dataset_name, stratum, prefix, file_suffix)
 
@@ -381,7 +336,7 @@ plot_correlation_single_dataset_heatmap <- function(
     return(invisible(NULL))
   }
 
-  # Complete (predictor x cell_type) grid so missing/untested cells render in grey
+  # Complete full grid so missing cells render in grey
   pos_map <- compute_block_xpos(present_preds, gap = 0.4)
   grid_dt <- data.table::CJ(predictor = present_preds, cell_type = y_order, unique = TRUE)
   grid_dt <- merge(
@@ -393,10 +348,15 @@ plot_correlation_single_dataset_heatmap <- function(
   grid_dt[, cell_type := factor(cell_type, levels = rev(y_order))]
   grid_dt[, xpos      := unname(pos_map[predictor])]
 
-  # Symmetric color scale (safe against all-NA input)
+  # Shared symmetric color scale floored at MIN_COLOR_LIMIT_R
   fin_vals <- grid_dt$pearson_r[is.finite(grid_dt$pearson_r)]
-  L <- if (length(fin_vals) > 0L) max(abs(fin_vals)) else 1
-  if (!is.finite(L) || L == 0) L <- 1
+  obs_L    <- if (length(fin_vals) > 0L) max(abs(fin_vals)) else MIN_COLOR_LIMIT_R
+  L <- if (!is.null(color_limit_override) && is.finite(color_limit_override) && color_limit_override > 0) {
+    max(color_limit_override, MIN_COLOR_LIMIT_R)
+  } else {
+    max(obs_L, MIN_COLOR_LIMIT_R)
+  }
+  if (!is.finite(L) || L <= 0) L <- 1
 
   # Significant cells (BH_FDR < 0.05) marked with black asterisks
   sig_dt <- grid_dt[is.finite(BH_FDR) & BH_FDR < 0.05 & is.finite(pearson_r)]
@@ -415,20 +375,49 @@ plot_correlation_single_dataset_heatmap <- function(
     ""
   }
 
-  title_txt <- if (nzchar(file_suffix)) {
+  title_txt <- if (!is.null(title_override)) {
+    title_override
+  } else if (nzchar(file_suffix)) {
     sprintf("CSN Subunit Protein vs %s (%s | %s; ordered by TP53_all)",
             prefix, dataset_name, stratum)
   } else {
     sprintf("CSN Subunit Protein vs %s (%s | %s)", prefix, dataset_name, stratum)
   }
   subtitle_txt <- if (nzchar(n_str)) {
-    sprintf("%s | Fill: Partial Pearson r | * BH FDR < 0.05 | Grey: NA", n_str)
+    sprintf("%s | %s | Fill: Partial Pearson r | * BH FDR < 0.05 | Grey: NA", n_str, covariate_label)
   } else {
-    "Fill: Partial Pearson r | * BH FDR < 0.05 | Grey: NA"
+    sprintf("%s | Fill: Partial Pearson r | * BH FDR < 0.05 | Grey: NA", covariate_label)
   }
 
+  # Compute canvas dimensions for exact 1:1 square cells with unclipped labels
+  n_ct        <- length(y_order)
+  x_span      <- (max(pos_map[present_preds]) - min(pos_map[present_preds])) + 1.2
+  y_span      <- n_ct + 0.2
+  cell_in     <- 0.24
+  max_y_chars <- max(nchar(unname(y_display_map)), na.rm = TRUE)
+  max_x_chars <- max(nchar(present_preds), na.rm = TRUE)
+  left_in     <- max(1.6, min(6.5, max_y_chars * 0.082 + 0.55))
+  right_in    <- max(1.8, max_x_chars * 0.060 + 1.20)
+  W           <- max(5.5, x_span * cell_in + left_in + right_in)
+
+  title_wrapped <- if (!is.null(title_txt) && nzchar(title_txt)) {
+    paste(strwrap(title_txt, width = max(38L, floor(W * 8.0))), collapse = "\n")
+  } else {
+    NULL
+  }
+  subtitle_wrapped <- if (!is.null(subtitle_txt) && nzchar(subtitle_txt)) {
+    paste(strwrap(subtitle_txt, width = max(44L, floor(W * 9.0))), collapse = "\n")
+  } else {
+    NULL
+  }
+  n_title_lines    <- if (!is.null(title_wrapped)) length(strsplit(title_wrapped, "\n", fixed = TRUE)[[1]]) else 0L
+  n_subtitle_lines <- if (!is.null(subtitle_wrapped)) length(strsplit(subtitle_wrapped, "\n", fixed = TRUE)[[1]]) else 0L
+  top_in           <- max(1.7, max_x_chars * 0.065 + 0.80 + n_title_lines * 0.24 + n_subtitle_lines * 0.20)
+  bottom_in        <- 0.55
+  H                <- max(3.4, y_span * cell_in + top_in + bottom_in)
+
   g <- ggplot2::ggplot(grid_dt, ggplot2::aes(x = xpos, y = cell_type, fill = pearson_r)) +
-    ggplot2::geom_tile(width = 1, height = 0.9, colour = NA) +
+    ggplot2::geom_tile(width = 0.92, height = 0.92, colour = NA) +
     ggplot2::geom_text(
       data        = sig_dt,
       ggplot2::aes(x = xpos, y = cell_type, label = "*"),
@@ -451,43 +440,49 @@ plot_correlation_single_dataset_heatmap <- function(
     ggplot2::scale_x_continuous(
       breaks   = unname(pos_map[present_preds]),
       labels   = present_preds,
-      expand   = ggplot2::expansion(mult = c(0.01, 0.02)),
+      expand   = ggplot2::expansion(add = c(0.6, 0.6)),
       position = "top"
     ) +
-    ggplot2::scale_y_discrete(labels = y_display_map) +
+    ggplot2::scale_y_discrete(
+      labels = y_display_map,
+      expand = ggplot2::expansion(add = c(0.6, 0.6))
+    ) +
     ggplot2::labs(
       x        = NULL,
       y        = NULL,
-      title    = title_txt,
-      subtitle = subtitle_txt
+      title    = title_wrapped,
+      subtitle = subtitle_wrapped
     ) +
     ggplot2::theme_minimal(base_size = 11) +
     ggplot2::theme(
       panel.grid       = ggplot2::element_blank(),
+      text             = ggplot2::element_text(color = "black"),
+      plot.title       = ggplot2::element_text(size = 11.5, face = "bold", color = "black", hjust = 0, margin = ggplot2::margin(b = 6)),
+      plot.subtitle    = ggplot2::element_text(size = 9.5, color = "black", hjust = 0, margin = ggplot2::margin(b = 6)),
+      plot.caption     = ggplot2::element_text(size = 8.5, color = "black", hjust = 1, margin = ggplot2::margin(t = 6)),
+      axis.title       = ggplot2::element_text(color = "black"),
+      axis.text        = ggplot2::element_text(color = "black"),
       axis.text.x.top  = ggplot2::element_text(
-        angle = 45, hjust = 0, vjust = 0, size = 9,
+        angle = 45, hjust = 0, vjust = 0, size = 9, color = "black",
         margin = ggplot2::margin(b = 8)
       ),
-      axis.text.y      = ggplot2::element_text(size = 9),
+      axis.text.y      = ggplot2::element_text(size = 9, color = "black"),
+      legend.title     = ggplot2::element_text(size = 10, color = "black"),
+      legend.text      = ggplot2::element_text(size = 9, color = "black"),
+      strip.text       = ggplot2::element_text(color = "black"),
       legend.position  = "right",
-      plot.margin      = ggplot2::margin(8, 22, 8, 8),
+      plot.margin      = ggplot2::margin(10, 22, 10, 10),
       plot.background  = ggplot2::element_rect(fill = "white", colour = NA),
-      panel.background = ggplot2::element_rect(fill = "white", colour = NA),
-      plot.title       = ggplot2::element_text(size = 11.5, face = "bold"),
-      plot.subtitle    = ggplot2::element_text(size = 9.5, color = "grey35")
+      panel.background = ggplot2::element_rect(fill = "white", colour = NA)
     ) +
-    ggplot2::coord_cartesian(clip = "off")
+    ggplot2::coord_fixed(ratio = 1, clip = "off")
 
-  # Dynamic figure dimensions accounting for y-label width and compact ESTIMATE panels
-  n_ct       <- length(y_order)
-  max_y_char <- max(nchar(unname(y_display_map)), na.rm = TRUE)
-  W <- max(8.5, length(present_preds) * 0.44 + max_y_char * 0.085 + 2.2)
-  H <- max(2.8, n_ct * 0.28 + 1.8)
-
-  base_bn <- paste0(
-    dataset_name, "_", stratum, "_", prefix,
-    "_single_dataset_correlation_heatmap", file_suffix
-  )
+  bn_head <- if (!is.null(base_name_prefix)) {
+    base_name_prefix
+  } else {
+    paste0(dataset_name, "_", stratum, "_", prefix)
+  }
+  base_bn <- paste0(bn_head, "_single_dataset_correlation_heatmap", file_suffix)
   save_heatmap_files(
     g = g, out_dir = out_dir, base_bn = base_bn,
     width = W, height = H, out_formats = out_formats, dpi = dpi, log_tag = log_tag
@@ -509,96 +504,312 @@ plot_correlation_single_dataset_heatmap <- function(
 }
 
 # ==============================================================================
-# Section 4: Generate Single-Dataset Heatmaps Across Datasets, Strata, Prefixes
+# Section 3: Mode-Aware Single-Dataset Heatmap Runner
 # ==============================================================================
 
-strata   <- sort(unique(full_dt$stratum))
-prefixes <- sort(unique(full_dt$prefix))
-datasets <- sort(unique(full_dt$dataset))
+run_single_dataset_heatmaps_for_mode <- function(cov_mode, base_input_dir, base_out_root) {
+  is_purity_adj <- identical(cov_mode, "PurityAdj")
+  mode_in_dir   <- if (is_purity_adj) base_input_dir else file.path(base_input_dir, NO_PURITY_SUBDIR)
+  mode_out_root <- if (is_purity_adj) base_out_root  else file.path(base_out_root,  NO_PURITY_SUBDIR)
+  cov_label     <- if (is_purity_adj) {
+    "Covariates: Sex, Age, WES_purity"
+  } else {
+    "Covariates: Sex, Age (no purity)"
+  }
 
-# Pre-compute per-cohort TP53_all reference y-axis ordering for cross-stratum alignment
-tp53_all_orders <- list()
-if ("TP53_all" %in% strata) {
-  for (ds in datasets) {
-    for (pfx in prefixes) {
-      ref_dt <- full_dt[dataset == ds & stratum == "TP53_all" & prefix == pfx]
-      if (nrow(ref_dt) == 0L) next
-      fin_cts <- unique(ref_dt[is.finite(pearson_r)]$cell_type)
-      if (length(fin_cts) == 0L) next
-      tp53_all_orders[[paste(ds, pfx, sep = "|")]] <- compute_y_order(
-        ref_dt[cell_type %in% fin_cts], pred_order = PRED_ORDER_ALL
+  if (!dir.exists(mode_in_dir)) {
+    message(sprintf("[%s] Input directory not found (%s); skipping mode.", cov_mode, mode_in_dir))
+    return(invisible(NULL))
+  }
+
+  all_files <- list.files(
+    mode_in_dir,
+    pattern    = "_correlation_predictor_.*\\.csv$",
+    recursive  = TRUE,
+    full.names = TRUE
+  )
+  all_files <- all_files[!grepl("^ALL_", basename(all_files))]
+  all_files <- all_files[!grepl("TP53_MUT_vs_WT_diff", all_files, fixed = TRUE)]
+  if (is_purity_adj) {
+    all_files <- all_files[!grepl(paste0("(^|/|\\\\)", NO_PURITY_SUBDIR, "(/|\\\\)"), all_files)]
+  }
+
+  if (length(all_files) == 0L) {
+    if (is_purity_adj) {
+      stop(
+        "No per-cohort correlation result files found in: ", mode_in_dir,
+        "\nPlease run CSN_subunits_protein_abundance_cell_type_correlation.R first.",
+        call. = FALSE
       )
+    } else {
+      message(sprintf("[%s] No per-cohort correlation files found in %s; skipping mode.",
+                      cov_mode, mode_in_dir))
+      return(invisible(NULL))
     }
   }
-}
 
-for (strat in strata) {
-  for (pfx in prefixes) {
-    for (ds in datasets) {
-      sub_dt <- full_dt[stratum == strat & prefix == pfx & dataset == ds]
-      if (nrow(sub_dt) == 0L) next
+  dir.create(mode_out_root, showWarnings = FALSE, recursive = TRUE)
 
-      message(sprintf("\n---------- %s | %s | %s ----------", ds, strat, pfx))
-      pfx_out_dir <- file.path(OUT_ROOT, strat, pfx)
+  message("\n############################################################")
+  message(sprintf("  Covariate Mode : %s (%s)", cov_mode, cov_label))
+  message(sprintf("  Input dir      : %s", mode_in_dir))
+  message(sprintf("  Output dir     : %s", mode_out_root))
+  message("############################################################\n")
 
-      # 1. Native ordering (ordered by this cohort x stratum's CSN_SCORE)
-      tryCatch(
-        plot_correlation_single_dataset_heatmap(
-          plot_dt      = sub_dt,
-          dataset_name = ds,
-          stratum      = strat,
-          prefix       = pfx,
-          out_dir      = pfx_out_dir
-        ),
-        error = function(e) {
-          message(sprintf("  [%s|%s|%s] ERROR: %s", ds, strat, pfx, conditionMessage(e)))
-        }
-      )
+  message(sprintf("[%s] Found %d per-cohort result files. Loading ...", cov_mode, length(all_files)))
+  dt_list <- lapply(all_files, data.table::fread)
+  full_dt <- data.table::rbindlist(dt_list, use.names = TRUE, fill = TRUE)
 
-      # 2. Cross-stratum aligned version locked to same cohort's TP53_all y-axis order
-      if (strat %in% c("TP53_MUT", "TP53_WT")) {
-        ref_order <- tp53_all_orders[[paste(ds, pfx, sep = "|")]]
-        if (!is.null(ref_order) && length(ref_order) > 0L) {
-          tryCatch(
-            plot_correlation_single_dataset_heatmap(
-              plot_dt          = sub_dt,
-              dataset_name     = ds,
-              stratum          = strat,
-              prefix           = pfx,
-              out_dir          = pfx_out_dir,
-              y_order_override = ref_order,
-              file_suffix      = "_ordered"
-            ),
-            error = function(e) {
-              message(sprintf("  [%s|%s|%s_ordered] ERROR: %s",
-                              ds, strat, pfx, conditionMessage(e)))
-            }
-          )
+  req_cols <- c("dataset", "stratum", "prefix", "predictor",
+                "cell_type", "pearson_r", "BH_FDR")
+  missing_cols <- setdiff(req_cols, names(full_dt))
+  if (length(missing_cols) > 0L) {
+    stop("[", cov_mode, "] Missing required column(s): ", paste(missing_cols, collapse = ", "), call. = FALSE)
+  }
+
+  full_dt[, `:=`(
+    pearson_r = as.numeric(pearson_r),
+    BH_FDR    = as.numeric(BH_FDR)
+  )]
+  full_dt <- unique(full_dt, by = c("dataset", "stratum", "prefix", "predictor", "cell_type"))
+
+  message(sprintf("[%s] Total unique records loaded : %d", cov_mode, nrow(full_dt)))
+  message(sprintf("[%s] Datasets found              : %s", cov_mode, paste(sort(unique(full_dt$dataset)), collapse = ", ")))
+  message(sprintf("[%s] Strata found                : %s", cov_mode, paste(sort(unique(full_dt$stratum)), collapse = ", ")))
+  message(sprintf("[%s] Prefixes found              : %s\n", cov_mode, paste(sort(unique(full_dt$prefix)), collapse = ", ")))
+
+  strata   <- sort(unique(full_dt$stratum))
+  prefixes <- sort(unique(full_dt$prefix))
+  datasets <- sort(unique(full_dt$dataset))
+
+  # Pre-compute per-cohort TP53_all y-orderings and shared color limits
+  tp53_all_orders  <- list()
+  shared_ds_limits <- list()
+  for (ds in datasets) {
+    for (pfx in prefixes) {
+      dp_key <- paste(ds, pfx, sep = "|")
+      dp_dt  <- full_dt[dataset == ds & prefix == pfx & predictor %in% PRED_ORDER_ALL]
+      vals   <- dp_dt$pearson_r[is.finite(dp_dt$pearson_r)]
+      shared_ds_limits[[dp_key]] <- max(if (length(vals) > 0L) max(abs(vals)) else MIN_COLOR_LIMIT_R,
+                                        MIN_COLOR_LIMIT_R)
+      if ("TP53_all" %in% strata) {
+        ref_dt <- dp_dt[stratum == "TP53_all"]
+        if (nrow(ref_dt) > 0L) {
+          fin_cts <- unique(ref_dt[is.finite(pearson_r)]$cell_type)
+          if (length(fin_cts) > 0L) {
+            tp53_all_orders[[dp_key]] <- compute_y_order(
+              ref_dt[cell_type %in% fin_cts], pred_order = PRED_ORDER_ALL
+            )
+          }
         }
       }
     }
   }
+
+  # --- 3a. Full per-prefix heatmaps -----------------------------------------
+  if (RUN_FULL_PREFIX_PLOTS) {
+    for (strat in strata) {
+      for (pfx in prefixes) {
+        for (ds in datasets) {
+          sub_dt <- full_dt[stratum == strat & prefix == pfx & dataset == ds]
+          if (nrow(sub_dt) == 0L) next
+
+          dp_key  <- paste(ds, pfx, sep = "|")
+          L_share <- shared_ds_limits[[dp_key]]
+          message(sprintf("\n---------- [%s] %s | %s | %s (shared +/-%.2f) ----------",
+                          cov_mode, ds, strat, pfx, L_share))
+          pfx_out_dir <- file.path(mode_out_root, strat, pfx)
+
+          fin_sub_cts <- unique(sub_dt[is.finite(pearson_r)]$cell_type)
+          yo_native   <- compute_y_order(
+            sub_dt[cell_type %in% fin_sub_cts],
+            pred_order = PRED_ORDER_ALL
+          )
+
+          # 1. Native ordering across all 3 predictor variants
+          if (length(yo_native) > 0L) {
+            for (vname in names(PRED_VARIANTS)) {
+              vinfo <- PRED_VARIANTS[[vname]]
+              ttl <- if (is.null(vinfo$label)) {
+                sprintf("CSN Subunit Protein vs %s (%s | %s)", pfx, ds, strat)
+              } else {
+                sprintf("CSN Subunit Protein vs %s (%s | %s | %s)", pfx, ds, strat, vinfo$label)
+              }
+              tryCatch(
+                plot_correlation_single_dataset_heatmap(
+                  plot_dt              = sub_dt,
+                  dataset_name         = ds,
+                  stratum              = strat,
+                  prefix               = pfx,
+                  out_dir              = pfx_out_dir,
+                  y_order_override     = yo_native,
+                  file_suffix          = vinfo$suffix,
+                  title_override       = ttl,
+                  color_limit_override = L_share,
+                  covariate_label      = cov_label,
+                  pred_order           = vinfo$preds
+                ),
+                error = function(e) {
+                  message(sprintf("  [%s|%s|%s|%s%s] ERROR: %s",
+                                  cov_mode, ds, strat, pfx, vinfo$suffix, conditionMessage(e)))
+                }
+              )
+            }
+          }
+
+          # 2. Cross-stratum panels aligned to TP53_all y-axis order
+          if (strat %in% c("TP53_MUT", "TP53_WT")) {
+            ref_order <- tp53_all_orders[[dp_key]]
+            if (!is.null(ref_order) && length(ref_order) > 0L) {
+              for (vname in names(PRED_VARIANTS)) {
+                vinfo <- PRED_VARIANTS[[vname]]
+                ttl_ord <- if (is.null(vinfo$label)) {
+                  sprintf("CSN Subunit Protein vs %s (%s | %s; ordered by TP53_all)", pfx, ds, strat)
+                } else {
+                  sprintf("CSN Subunit Protein vs %s (%s | %s | %s; ordered by TP53_all)",
+                          pfx, ds, strat, vinfo$label)
+                }
+                tryCatch(
+                  plot_correlation_single_dataset_heatmap(
+                    plot_dt              = sub_dt,
+                    dataset_name         = ds,
+                    stratum              = strat,
+                    prefix               = pfx,
+                    out_dir              = pfx_out_dir,
+                    y_order_override     = ref_order,
+                    file_suffix          = paste0("_ordered", vinfo$suffix),
+                    title_override       = ttl_ord,
+                    color_limit_override = L_share,
+                    covariate_label      = cov_label,
+                    pred_order           = vinfo$preds
+                  ),
+                  error = function(e) {
+                    message(sprintf("  [%s|%s|%s|%s_ordered%s] ERROR: %s",
+                                    cov_mode, ds, strat, pfx, vinfo$suffix, conditionMessage(e)))
+                  }
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  # --- 3b. User-selected cell-type subsets ---
+  if (RUN_CUSTOM_COMBOS && length(CELL_TYPE_COMBOS) > 0L) {
+    for (combo_name in names(CELL_TYPE_COMBOS)) {
+      combo_cfg <- CELL_TYPE_COMBOS[[combo_name]]
+      if (is.null(combo_cfg$prefix) || is.null(combo_cfg$cell_types) || length(combo_cfg$cell_types) == 0L) {
+        warning(sprintf("Skipping malformed CELL_TYPE_COMBOS entry: '%s'", combo_name))
+        next
+      }
+
+      pfx        <- combo_cfg$prefix
+      target_cts <- unique(as.character(combo_cfg$cell_types))
+      avail_cts  <- unique(full_dt[prefix == pfx]$cell_type)
+      missing_ct <- setdiff(target_cts, avail_cts)
+      if (length(missing_ct) > 0L) {
+        warning(sprintf(
+          "[%s] CELL_TYPE_COMBOS[['%s']] (%s): cell type(s) not found in single-dataset data: %s",
+          cov_mode, combo_name, pfx, paste(missing_ct, collapse = ", ")
+        ))
+      }
+
+      for (ds in datasets) {
+        c_dt    <- full_dt[dataset == ds & prefix == pfx & cell_type %in% target_cts & predictor %in% PRED_ORDER_ALL]
+        c_vals  <- c_dt$pearson_r[is.finite(c_dt$pearson_r)]
+        L_combo <- max(if (length(c_vals) > 0L) max(abs(c_vals)) else MIN_COLOR_LIMIT_R,
+                       MIN_COLOR_LIMIT_R)
+
+        for (strat in strata) {
+          combo_out_dir <- file.path(mode_out_root, "custom_combos", combo_name, strat)
+          sub_dt <- full_dt[stratum == strat & prefix == pfx & dataset == ds]
+          if (nrow(sub_dt) == 0L) next
+
+          message(sprintf("\n---------- [%s | Custom: %s] %s | %s | %s (shared +/-%.2f) ----------",
+                          cov_mode, combo_name, ds, strat, pfx, L_combo))
+          for (vname in names(PRED_VARIANTS)) {
+            vinfo <- PRED_VARIANTS[[vname]]
+            ttl_c <- if (is.null(vinfo$label)) {
+              sprintf("CSN Subunit Protein vs %s (%s | %s | %s)", pfx, combo_name, ds, strat)
+            } else {
+              sprintf("CSN Subunit Protein vs %s (%s | %s | %s | %s)",
+                      pfx, combo_name, ds, strat, vinfo$label)
+            }
+            tryCatch(
+              plot_correlation_single_dataset_heatmap(
+                plot_dt              = sub_dt,
+                dataset_name         = ds,
+                stratum              = strat,
+                prefix               = pfx,
+                out_dir              = combo_out_dir,
+                y_order_override     = target_cts,
+                file_suffix          = vinfo$suffix,
+                title_override       = ttl_c,
+                base_name_prefix     = paste0(ds, "_", strat, "_", pfx, "_", combo_name),
+                color_limit_override = L_combo,
+                covariate_label      = cov_label,
+                pred_order           = vinfo$preds
+              ),
+              error = function(e) {
+                message(sprintf("  [%s|Custom:%s|%s|%s|%s%s] ERROR: %s",
+                                cov_mode, combo_name, ds, strat, pfx, vinfo$suffix, conditionMessage(e)))
+              }
+            )
+          }
+        }
+      }
+    }
+  }
+
+  # --- Reproducibility record ---
+  session_file <- file.path(mode_out_root, "sessionInfo.txt")
+  writeLines(
+    c(
+      paste("Run date:", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")),
+      paste("Project root:", BASE_DIR),
+      paste("Covariate mode:", cov_mode, sprintf("(%s)", cov_label)),
+      paste("Input directory:", mode_in_dir),
+      paste("Output directory:", mode_out_root),
+      paste("Output formats:", paste(OUT_FORMATS, collapse = ", "), sprintf("(%d DPI)", OUT_DPI)),
+      sprintf("Color scale floor: +/-%.2f (shared across strata & predictor variants per cohort/prefix)",
+              MIN_COLOR_LIMIT_R),
+      sprintf("RUN_FULL_PREFIX_PLOTS = %s | RUN_CUSTOM_COMBOS = %s | Combos: %s",
+              RUN_FULL_PREFIX_PLOTS, RUN_CUSTOM_COMBOS,
+              if (length(CELL_TYPE_COMBOS) > 0L) paste(names(CELL_TYPE_COMBOS), collapse = ", ") else "none"),
+      "Variants exported: all, subunits_only, resid_only | Cell aspect ratio: 1:1 | Text color: black",
+      "",
+      utils::capture.output(utils::sessionInfo())
+    ),
+    session_file
+  )
+  invisible(NULL)
 }
 
 # ==============================================================================
-# Section 5: Reproducibility Record
+# Section 4: Execute Across All Covariate Modes
 # ==============================================================================
 
-session_file <- file.path(OUT_ROOT, "sessionInfo.txt")
-writeLines(
-  c(
-    paste("Run date:", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")),
-    paste("Project root:", BASE_DIR),
-    paste("Input directory:", INPUT_DIR),
-    paste("Output directory:", OUT_ROOT),
-    paste("Output formats:", paste(OUT_FORMATS, collapse = ", "), sprintf("(%d DPI)", OUT_DPI)),
-    "",
-    utils::capture.output(utils::sessionInfo())
-  ),
-  session_file
-)
+message("\n============================================================")
+message("  CSN Subunits Protein Abundance vs Cell Type Single-Dataset Heatmaps")
+message("  Project root    : ", BASE_DIR)
+message("  Base input dir  : ", INPUT_DIR)
+message("  Base output dir : ", OUT_ROOT)
+message("  Covariate modes : ", paste(COVARIATE_MODES, collapse = ", "))
+message("  Formats         : ", paste(OUT_FORMATS, collapse = ", "))
+message("============================================================\n")
+
+for (cov_mode in COVARIATE_MODES) {
+  run_single_dataset_heatmaps_for_mode(
+    cov_mode       = cov_mode,
+    base_input_dir = INPUT_DIR,
+    base_out_root  = OUT_ROOT
+  )
+}
 
 message("\n============================================================")
 message("  All single-dataset heatmaps completed successfully!")
-message("  Output directory: ", OUT_ROOT)
+message("  Base output directory: ", OUT_ROOT)
+message("  Covariate modes run  : ", paste(COVARIATE_MODES, collapse = ", "))
 message("============================================================\n")

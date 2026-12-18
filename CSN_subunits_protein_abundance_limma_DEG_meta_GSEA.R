@@ -1,35 +1,9 @@
 ################################################################################
-# CSN Subunits Protein Abundance Pan-Cancer Meta-DEG Preranked GSEA (fgsea)
+# CSN Subunits Protein Meta-DEG Preranked GSEA (fgsea)
 #
-# Description:
-#   For each TP53 stratum and CSN predictor, perform preranked Gene Set
-#   Enrichment Analysis (GSEA) against MSigDB collections using the pan-cancer
-#   Liptak-Stouffer meta Z-scores from
-#   CSN_subunits_protein_abundance_limma_DEG_meta.R.
-#
-# Methodological Specifications:
-#   1. Ranking metric:
-#      Pan-cancer sample-size-weighted Liptak-Stouffer `meta_Z_score`, which
-#      integrates both effect direction and cross-cohort statistical evidence.
-#      Rows flagged `is_predictor == TRUE` and unmapped Ensembl IDs are
-#      excluded prior to ranking.
-#   2. Outcome-independent deduplication:
-#      When multiple Ensembl IDs map to the same HGNC symbol, the representative
-#      record is selected by highest cross-cohort coverage (`n_datasets`, then
-#      `total_samples`, then deterministic `ensembl_id_base`) rather than
-#      maximum |meta_Z_score|, preventing selection bias.
-#   3. Deterministic multilevel GSEA (fgsea):
-#      Runs fgsea::fgsea() with scoreType = "std", nPermSimple = 10000,
-#      eps = 0, and deterministic serial BiocParallel RNG seeding
-#      (SerialParam(RNGseed = GSEA_SEED)).
-#   4. MSigDB compatibility:
-#      Supports both msigdbr >= 10.0.0 (`collection` / `subcollection`) and
-#      msigdbr < 10.0.0 (`category` / `subcategory`).
-#
-# References:
-#   - Korotkevich G et al. (2021) bioRxiv doi:10.1101/060012.
-#   - Subramanian A et al. (2005) PNAS 102(43):15545-15550.
-#   - Willer CJ, Li Y, Abecasis GR (2010) Bioinformatics 26(17):2190-2191.
+# Input : Pan-cancer meta-DEG Z-scores from CSN_subunits_protein_abundance_limma_DEG_meta.R.
+# Method: Deterministic multilevel fgsea on outcome-independently deduplicated meta Z-scores against MSigDB collections.
+# Output: Per-stratum/predictor meta-DEG GSEA CSV tables and summary.
 ################################################################################
 
 # ==============================================================================
@@ -119,11 +93,11 @@ DEG_META_ROOT <- file.path(BASE_DIR, "CSN_subunits_protein_abundance_limma_DEG_m
 OUT_ROOT      <- file.path(BASE_DIR, "CSN_subunits_protein_abundance_limma_DEG_meta_GSEA")
 dir.create(OUT_ROOT, showWarnings = FALSE, recursive = TRUE)
 
-# ---- 1a. User-configurable subset filters ------------------------------------
+# ---- 1a. Subset filters (NULL = all) -----------------------------------------
 STRATA_TO_RUN   <- NULL
 SUBUNITS_TO_RUN <- NULL
 
-# ---- 1b. User-configurable MSigDB collections --------------------------------
+# ---- 1b. MSigDB gene set collections -----------------------------------------
 MSIGDB_COLLECTIONS <- list(
   list(collection = "H", subcollection = NULL, label = "Hallmark")
 )
@@ -297,8 +271,7 @@ run_fgsea_one <- function(deg_filepath, stratum, subunit,
 
   if (nrow(deg_df) == 0L) return(NULL)
 
-  # Outcome-independent deduplication of duplicate HGNC symbols:
-  # Prefer highest cohort coverage (`n_datasets`), then `total_samples`, then `ensembl_id_base`.
+  # Deduplicate HGNC symbols by n_datasets, total_samples, then ensembl_id_base
   if (anyDuplicated(deg_df$gene_symbol)) {
     ord_ds  <- if ("n_datasets" %in% names(deg_df))    -as.numeric(deg_df$n_datasets)    else rep(0, nrow(deg_df))
     ord_tot <- if ("total_samples" %in% names(deg_df)) -as.numeric(deg_df$total_samples) else rep(0, nrow(deg_df))

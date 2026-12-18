@@ -1,20 +1,9 @@
 ################################################################################
-# CSN Subunits Protein Abundance Meta-DEG Gene-Set Member Heatmaps
+# CSN Subunits Protein Meta-DEG Gene-Set Member Heatmaps
 #
-# Description:
-#   Generate publication-quality protein-level heatmaps of pan-cancer
-#   Liptak-Stouffer meta Z-scores for the top or bottom N proteins within
-#   selected MSigDB Hallmark gene sets, ranked by CSN_SCORE meta Z-score.
-#   Consumes outputs from CSN_subunits_protein_abundance_limma_DEG_meta.R.
-#
-# Output Versions per (stratum, gene set, direction):
-#   1. Full predictors (default filename): Z_CSN_SCORE + subunits + RESIDUAL_*
-#   2. Subunits only (`_subunits_only`): Z_CSN_SCORE + individual subunits
-#      (preserving order and gap between Z_CSN_SCORE and Z_GPS1)
-#   3. Residual subunits only (`_resid_only`): Z_CSN_SCORE + Z_RESIDUAL_*
-#      (preserving order and gap between Z_CSN_SCORE and Z_RESIDUAL_GPS1)
-#   Each version exports 600 DPI LZW TIFF, vector PDF, and matching source CSV
-#   (`*_data.csv`), with exact 1:1 square cells and pure black text throughout.
+# Input : Pan-cancer meta-DEG outputs from CSN_subunits_protein_abundance_limma_DEG_meta.R and MSigDB Hallmark sets.
+# Method: Plot top/bottom 15 proteins per Hallmark gene set ranked by CSN_SCORE Meta Z with shared scales across variants and grey NA tiles.
+# Output: 600 DPI TIFF, vector PDF, and source CSV files (all, subunits_only, resid_only).
 ################################################################################
 
 # ==============================================================================
@@ -174,8 +163,7 @@ get_predictor_name <- function(file_path, stratum) {
   paste0("Z_", p_name)
 }
 
-#' Compute x-axis positions with visual gaps separating CSN_SCORE, individual,
-#' and RESIDUAL_* predictor blocks
+#' Compute x-axis positions with gaps between predictor blocks
 compute_block_xpos <- function(present_preds, gap = 0.4) {
   block_of <- function(p) {
     if (p == "Z_CSN_SCORE") return(1L)
@@ -198,7 +186,7 @@ compute_block_xpos <- function(present_preds, gap = 0.4) {
   pos_map
 }
 
-#' Read and outcome-independently deduplicate all predictor CSVs for one stratum
+#' Read and deduplicate predictor CSVs for one stratum
 read_stratum_data <- function(stratum) {
   stratum_dir <- file.path(INPUT_DIR, stratum)
   if (!dir.exists(stratum_dir)) {
@@ -253,12 +241,13 @@ read_stratum_data <- function(stratum) {
   as.data.frame(data.table::rbindlist(valid_data, use.names = TRUE))
 }
 
-#' Plot top/bottom N gene-set members ranked by Z_CSN_SCORE for a predictor subset
+#' Plot top/bottom N gene-set members ranked by Z_CSN_SCORE
 plot_geneset_heatmap <- function(df_long, gs_name, stratum,
-                                 direction    = c("top", "bottom"),
-                                 n_genes      = 15L,
-                                 pred_subset  = PRED_ORDER,
-                                 variant_lbl  = NULL) {
+                                 direction            = c("top", "bottom"),
+                                 n_genes              = 15L,
+                                 pred_subset          = PRED_ORDER,
+                                 variant_lbl          = NULL,
+                                 color_limit_override = NULL) {
   direction <- match.arg(direction)
 
   if (!(gs_name %in% names(hallmark_list))) {
@@ -295,21 +284,44 @@ plot_geneset_heatmap <- function(df_long, gs_name, stratum,
 
   df_plot <- df_sub %>%
     dplyr::filter(gene_symbol %in% ordered_genes, predictor %in% present_preds) %>%
-    dplyr::distinct(gene_symbol, predictor, .keep_all = TRUE) %>%
-    dplyr::mutate(gene_symbol = factor(gene_symbol, levels = rev(ordered_genes)))
+    dplyr::distinct(gene_symbol, predictor, .keep_all = TRUE)
 
   pos_map <- compute_block_xpos(present_preds, gap = 0.4)
-  df_plot$xpos <- unname(pos_map[df_plot$predictor])
 
-  palette <- if (grepl("interaction", tolower(stratum))) {
+  # Complete full grid so untested cells render in grey
+  grid_plot <- expand.grid(
+    gene_symbol = ordered_genes,
+    predictor   = present_preds,
+    stringsAsFactors = FALSE
+  )
+  grid_plot <- dplyr::left_join(
+    grid_plot,
+    df_plot[, c("gene_symbol", "predictor", "meta_Z_score", "meta_BH_FDR"), drop = FALSE],
+    by = c("gene_symbol", "predictor")
+  )
+  grid_plot$gene_symbol <- factor(grid_plot$gene_symbol, levels = rev(ordered_genes))
+  grid_plot$xpos        <- unname(pos_map[grid_plot$predictor])
+
+  is_interaction <- grepl("interaction", tolower(stratum))
+  palette <- if (is_interaction) {
     c(low = "#2E7D32", mid = "#FFFFFF", high = "#FB8C00")
   } else {
     c(low = "#053061", mid = "#FFFFFF", high = "#67001F")
   }
 
-  z_fin <- df_plot$meta_Z_score[is.finite(df_plot$meta_Z_score)]
-  L <- if (length(z_fin) > 0L) ceiling(max(abs(z_fin), na.rm = TRUE)) else 1
-  if (!is.finite(L) || L == 0) L <- 1
+  # Shared symmetric color limit across all predictor variants
+  z_all_fin <- df_sub$meta_Z_score[
+    df_sub$gene_symbol %in% ordered_genes &
+      df_sub$predictor %in% PRED_ORDER &
+      is.finite(df_sub$meta_Z_score)
+  ]
+  obs_L <- if (length(z_all_fin) > 0L) ceiling(max(abs(z_all_fin), na.rm = TRUE)) else 1
+  L <- if (!is.null(color_limit_override) && is.finite(color_limit_override) && color_limit_override > 0) {
+    color_limit_override
+  } else {
+    obs_L
+  }
+  if (!is.finite(L) || L <= 0) L <- 1
 
   raw_title <- if (is.null(variant_lbl)) {
     sprintf("%s (%s %d | %s)", gs_name, direction, length(ordered_genes), stratum)
@@ -328,22 +340,31 @@ plot_geneset_heatmap <- function(df_long, gs_name, stratum,
   right_in    <- max(1.9, max_x_chars * 0.062 + 1.15)
   W           <- max(5.8, x_span * cell_in + left_in + right_in)
 
+  raw_caption <- if (is_interaction) {
+    "Black dot: meta BH FDR < 0.05 | Grey tile: not tested (NA) | Positive Meta Z: TP53_MUT > TP53_WT (MUT - WT)"
+  } else {
+    "Black dot: meta BH FDR < 0.05 | Grey tile: not tested (NA)"
+  }
+  caption_txt <- paste(strwrap(raw_caption, width = max(44L, floor(W * 10.0))), collapse = "\n")
+  n_cap_lines <- length(strsplit(caption_txt, "\n", fixed = TRUE)[[1]])
+
   title_wrapped <- paste(strwrap(raw_title, width = max(36L, floor(W * 8.0))), collapse = "\n")
   n_title_lines <- length(strsplit(title_wrapped, "\n", fixed = TRUE)[[1]])
   top_in        <- max(1.7, max_x_chars * 0.068 + 0.75 + n_title_lines * 0.24)
-  bottom_in     <- 0.55
+  bottom_in     <- 0.55 + max(0L, n_cap_lines - 1L) * 0.18
   H             <- max(4.5, y_span * cell_in + top_in + bottom_in)
 
-  p <- ggplot2::ggplot(df_plot, ggplot2::aes(x = xpos, y = gene_symbol, fill = meta_Z_score)) +
+  p <- ggplot2::ggplot(grid_plot, ggplot2::aes(x = xpos, y = gene_symbol, fill = meta_Z_score)) +
     ggplot2::geom_tile(width = 0.92, height = 0.92, color = NA) +
     ggplot2::geom_point(
-      data = dplyr::filter(df_plot, is.finite(meta_BH_FDR) & meta_BH_FDR < 0.05),
+      data = dplyr::filter(grid_plot, is.finite(meta_BH_FDR) & meta_BH_FDR < 0.05 & is.finite(meta_Z_score)),
       ggplot2::aes(x = xpos, y = gene_symbol),
       shape = 16, size = 1.6, color = "black", inherit.aes = FALSE
     ) +
     ggplot2::scale_fill_gradient2(
       low = palette[["low"]], mid = palette[["mid"]], high = palette[["high"]],
-      limits = c(-L, L), midpoint = 0, oob = scales::squish, name = "Meta Z"
+      limits = c(-L, L), midpoint = 0, oob = scales::squish,
+      na.value = "grey85", name = "Meta Z"
     ) +
     ggplot2::scale_x_continuous(
       breaks   = unname(pos_map[present_preds]),
@@ -358,7 +379,7 @@ plot_geneset_heatmap <- function(df_long, gs_name, stratum,
       x       = NULL,
       y       = NULL,
       title   = title_wrapped,
-      caption = "Black dot: meta BH FDR < 0.05"
+      caption = caption_txt
     ) +
     ggplot2::theme_minimal(base_size = 11) +
     ggplot2::theme(

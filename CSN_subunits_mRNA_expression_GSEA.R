@@ -1,42 +1,9 @@
 ################################################################################
-# CSN Subunits Protein-to-mRNA Preranked GSEA Pipeline (fgsea)
+# CSN Subunits Protein-to-mRNA Preranked GSEA (fgsea)
 #
-# Description:
-#   For each CPTAC cohort, TP53 stratum, and CSN protein predictor (individual
-#   subunits, CSN_SCORE, and resid_*), perform preranked Gene Set Enrichment
-#   Analysis (GSEA) against MSigDB gene set collections using limma-trend
-#   moderated t-statistics from CSN_subunits_mRNA_expression_limma_DEG.R.
-#
-# Methodological Specifications:
-#   1. Ranking metric:
-#      Moderated t-statistics from limma::eBayes(fit, trend = TRUE, robust = TRUE)
-#      on expressed protein-coding mRNAs. Rows flagged `is_predictor == TRUE`
-#      (cis CSN subunit mRNAs) and unmapped Ensembl IDs are excluded prior to
-#      ranking.
-#   2. Outcome-independent deduplication:
-#      When multiple Ensembl IDs map to the same HGNC symbol, the representative
-#      record is chosen using strictly outcome-independent criteria (highest
-#      non-missing count `n_samples`, breaking ties by highest `AveExpr` and
-#      deterministic `ensembl_id_base`) rather than maximum |t-statistic|,
-#      preventing selection bias.
-#   3. Deterministic multilevel GSEA (fgsea):
-#      Executed via fgsea::fgsea() with scoreType = "std", nPermSimple = 10000,
-#      eps = 0 (adaptive multilevel splitting without arbitrary p-value floor
-#      for accurate downstream Stouffer meta-analysis), and deterministic serial
-#      BiocParallel RNG seeding (SerialParam(RNGseed = GSEA_SEED)).
-#   4. Downstream meta-analysis compatibility:
-#      Propagates cohort predictor sample size (`n_samples`) into all GSEA
-#      outputs so CSN_subunits_mRNA_expression_GSEA_meta.R performs exact
-#      sample-size-weighted Liptak-Stouffer meta-analysis (w = sqrt(n_samples)).
-#   5. MSigDB compatibility:
-#      Automatically supports both msigdbr >= 10.0.0 (`collection` /
-#      `subcollection`) and msigdbr < 10.0.0 (`category` / `subcategory`).
-#
-# References:
-#   - Korotkevich G et al. (2021) Fast gene set enrichment analysis. bioRxiv
-#     doi:10.1101/060012.
-#   - Subramanian A et al. (2005) PNAS 102(43):15545-15550.
-#   - Ritchie ME et al. (2015) Nucleic Acids Res 43(7):e47.
+# Input : Per-cohort mRNA moderated t-statistics from CSN_subunits_mRNA_expression_limma_DEG.R.
+# Method: Deterministic multilevel fgsea against MSigDB collections per cohort, TP53 stratum, and CSN predictor.
+# Output: Per-cohort and combined GSEA CSV tables with cohort and effective sample sizes.
 ################################################################################
 
 # ==============================================================================
@@ -126,17 +93,12 @@ DEG_ROOT <- file.path(BASE_DIR, "CSN_subunits_mRNA_expression_limma_DEG")
 OUT_ROOT <- file.path(BASE_DIR, "CSN_subunits_mRNA_expression_GSEA")
 dir.create(OUT_ROOT, showWarnings = FALSE, recursive = TRUE)
 
-# ---- 1a. User-configurable subset filters ------------------------------------
+# ---- 1a. Subset filters (NULL = all) -----------------------------------------
 DATASETS_TO_RUN <- NULL
 STRATA_TO_RUN   <- NULL
 SUBUNITS_TO_RUN <- NULL
 
-# ---- 1b. User-configurable MSigDB gene set collections -----------------------
-# Each entry specifies:
-#   collection    : MSigDB collection code (e.g., "H", "C2", "C5")
-#   subcollection : MSigDB subcollection code or NULL (e.g., "CP:REACTOME", "GO:BP")
-#   label         : short output label used in filenames
-# (Legacy keys `category` / `subcategory` are also accepted for convenience.)
+# ---- 1b. MSigDB gene set collections -----------------------------------------
 MSIGDB_COLLECTIONS <- list(
   list(collection = "H", subcollection = NULL, label = "Hallmark")
 )
@@ -144,7 +106,7 @@ MSIGDB_COLLECTIONS <- list(
 # ---- 1c. GSEA parameters -----------------------------------------------------
 GSEA_MIN_SIZE <- 15L    # minimum overlap size per gene set
 GSEA_MAX_SIZE <- 500L   # maximum overlap size per gene set
-GSEA_NPERM    <- 10000L # simple permutation count for multilevel fgsea
+GSEA_NPERM    <- 10000L # fgsea permutation count
 GSEA_SEED     <- 42L    # RNG seed for deterministic reproducibility
 GSEA_EPS      <- 0      # exact adaptive multilevel p-value boundary
 
@@ -299,13 +261,34 @@ run_fgsea_one <- function(deg_filepath, ds_id, stratum, subunit,
 
   deg_df <- data.table::fread(deg_filepath, header = TRUE)
 
-  # Capture cohort-level sample size for downstream GSEA meta-analysis weighting
+  # Record sample size and effective N (for TP53_interaction)
   n_samples_cohort <- if ("n_samples_total" %in% names(deg_df)) {
     as.integer(deg_df$n_samples_total[1])
   } else if ("n_samples" %in% names(deg_df)) {
     as.integer(max(deg_df$n_samples, na.rm = TRUE))
   } else {
     NA_integer_
+  }
+  n_samples_mut_cohort <- if ("n_samples_MUT_total" %in% names(deg_df)) {
+    as.integer(deg_df$n_samples_MUT_total[1])
+  } else {
+    NA_integer_
+  }
+  n_samples_wt_cohort <- if ("n_samples_WT_total" %in% names(deg_df)) {
+    as.integer(deg_df$n_samples_WT_total[1])
+  } else {
+    NA_integer_
+  }
+  n_samples_eff_cohort <- if ("n_samples_eff_total" %in% names(deg_df) &&
+                              is.finite(deg_df$n_samples_eff_total[1])) {
+    as.numeric(deg_df$n_samples_eff_total[1])
+  } else if (stratum == "TP53_interaction" &&
+             is.finite(n_samples_mut_cohort) && is.finite(n_samples_wt_cohort) &&
+             (n_samples_mut_cohort + n_samples_wt_cohort) > 0) {
+    4 * as.numeric(n_samples_mut_cohort) * as.numeric(n_samples_wt_cohort) /
+      (as.numeric(n_samples_mut_cohort) + as.numeric(n_samples_wt_cohort))
+  } else {
+    as.numeric(n_samples_cohort)
   }
 
   # Exclude predictor-construct cis CSN mRNA(s)
@@ -329,9 +312,7 @@ run_fgsea_one <- function(deg_filepath, ds_id, stratum, subunit,
 
   if (nrow(deg_df) == 0L) return(NULL)
 
-  # Outcome-independent deduplication of duplicate HGNC gene symbols:
-  # Prefer highest non-missing sample count (`n_samples`), then highest mean
-  # mRNA expression (`AveExpr`), then deterministic Ensembl ID order.
+  # Deduplicate HGNC symbols by n_samples, AveExpr, then Ensembl ID
   if (anyDuplicated(deg_df$gene_symbol)) {
     ord_n   <- if ("n_samples" %in% names(deg_df)) -as.numeric(deg_df$n_samples) else rep(0, nrow(deg_df))
     ord_ave <- if ("AveExpr" %in% names(deg_df))   -as.numeric(deg_df$AveExpr)   else rep(0, nrow(deg_df))
@@ -390,11 +371,14 @@ run_fgsea_one <- function(deg_filepath, ds_id, stratum, subunit,
   fgsea_res$csn_subunit    <- subunit
   fgsea_res$collection     <- coll_label
   fgsea_res$n_samples      <- n_samples_cohort
+  fgsea_res$n_samples_MUT  <- n_samples_mut_cohort
+  fgsea_res$n_samples_WT   <- n_samples_wt_cohort
+  fgsea_res$n_samples_eff  <- n_samples_eff_cohort
   fgsea_res$n_ranked_genes <- length(ranks)
 
   col_order <- c(
     "dataset", "stratum", "csn_subunit", "collection",
-    "n_samples", "n_ranked_genes",
+    "n_samples", "n_samples_MUT", "n_samples_WT", "n_samples_eff", "n_ranked_genes",
     "pathway", "pval", "padj", "log2err", "ES", "NES", "size", "leadingEdge"
   )
   col_order <- col_order[col_order %in% names(fgsea_res)]
@@ -510,6 +494,7 @@ if (length(all_gsea_results) > 0L) {
     dplyr::group_by(dataset, stratum, csn_subunit, collection) %>%
     dplyr::summarise(
       n_samples         = dplyr::first(n_samples),
+      n_samples_eff     = round(dplyr::first(n_samples_eff), 2),
       n_ranked_genes    = dplyr::first(n_ranked_genes),
       n_pathways_tested = sum(is.finite(pval)),
       n_sig_FDR_0.05    = sum(padj < 0.05, na.rm = TRUE),

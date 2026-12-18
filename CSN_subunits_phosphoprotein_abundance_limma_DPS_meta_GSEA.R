@@ -1,47 +1,9 @@
 ################################################################################
-# CSN Subunits Phosphoprotein Abundance Pan-Cancer Meta-DPS PTM-SEA Pipeline
+# CSN Subunits Meta-DPS Preranked PTM-SEA
 #
-# Description:
-#   For each TP53 stratum and CSN predictor (individual subunits, CSN_SCORE,
-#   and resid_*), perform preranked phosphosite-level Set Enrichment Analysis
-#   (PTM-SEA) against human phosphorylation signatures in PTMsigDB v2.0.0 using
-#   pan-cancer Liptak-Stouffer `meta_Z_score` rankings from
-#   CSN_subunits_phosphoprotein_abundance_limma_DPS_meta.R.
-#
-# Methodological Specifications:
-#   1. PTMsigDB v2.0.0 curation & 15-mer flanking indexing:
-#      Reads the "human" sheet of data_PTMsigDB_all_sites_v2.0.0.xlsx and
-#      retains strictly phosphorylation sites (`site.ptm == "p"`, 15-mer
-#      flanking sequence, direction in {"u", "d"}). Signatures are indexed
-#      directly by 15-mer flanking sequence (matching Broad's official flanking
-#      PTMsigDB format; Krug et al., 2019), eliminating paralog collisions and
-#      preserving the full measured pan-cancer phosphoproteome universe.
-#   2. Outcome-independent deduplication of duplicate 15-mers:
-#      Rows flagged `is_predictor == TRUE` are excluded. Duplicate 15-mers
-#      across peptides/multiplicities are resolved strictly by outcome-
-#      independent coverage criteria: highest `n_datasets`, then highest
-#      `total_samples`, then deterministic `phospho_site_id` (never max |Z|).
-#   3. Unbiased Krug et al. (2019) PTM-SEA on the original N-site universe:
-#      Avoids `c(Z, -Z)` universe doubling by scoring all signatures on the
-#      original N-site `meta_Z_score` vector:
-#      - Unidirectional 'u'-only signatures: exact multilevel fgsea
-#        (`scoreType = "std"`, `nPermSimple = GSEA_NPERM`, `eps = GSEA_EPS`,
-#        `SerialParam(RNGseed = GSEA_SEED)`).
-#      - Unidirectional 'd'-only signatures: exact multilevel fgsea with
-#        negated ES and NES (positive NES = concordant downregulation).
-#      - Bi-directional ('u' + 'd') signatures: exact Krug et al. (2019)
-#        signed enrichment score `ES = ES(S_u) - ES(S_d)` evaluated against
-#        deterministic disjoint permutation nulls drawn without replacement
-#        from `1..N`, with adaptive two-stage tail refinement
-#        (`GSEA_BIDIR_NPERM_INIT` -> `GSEA_BIDIR_NPERM_MAX`).
-#      Joint BH FDR (`padj`) is computed across all tested signatures per
-#      (stratum, predictor).
-#
-# References:
-#   - Krug K et al. (2019) Mol Cell Proteomics 18(3):576-593.
-#   - Korotkevich G et al. (2021) bioRxiv doi:10.1101/060012.
-#   - Willer CJ, Li Y, Abecasis GR (2010) Bioinformatics 26(17):2190-2191.
-#   - Subramanian A et al. (2005) PNAS 102(43):15545-15550.
+# Input : Pan-cancer meta-DPS Z-scores from CSN_subunits_phosphoprotein_abundance_limma_DPS_meta.R and PTMsigDB v2.0.0.
+# Method: Direction-aware PTM-SEA on 15-mer flanking sites (multilevel fgsea for unidirectional; adaptive permutation for bi-directional signatures).
+# Output: Per-stratum/predictor meta-DPS PTM-SEA CSV tables and summary.
 ################################################################################
 
 # ==============================================================================
@@ -129,18 +91,19 @@ OUT_ROOT      <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_limm
 PTMSIGDB_FILE <- file.path(BASE_DIR, "data_PTMsigDB_all_sites_v2.0.0.xlsx")
 dir.create(OUT_ROOT, showWarnings = FALSE, recursive = TRUE)
 
-# ---- 1a. User-configurable subset filters ------------------------------------
+# ---- 1a. Subset filters (NULL = all) -----------------------------------------
 STRATA_TO_RUN   <- NULL
 SUBUNITS_TO_RUN <- NULL
 
 # ---- 1b. PTM-SEA parameters --------------------------------------------------
-GSEA_MIN_SIZE          <- 5L      # minimum overlapping phosphosites per signature
-GSEA_MAX_SIZE          <- 500L    # maximum overlapping phosphosites per signature
-GSEA_NPERM             <- 10000L  # simple permutation count for multilevel fgsea
-GSEA_BIDIR_NPERM_INIT  <- 5000L   # stage-1 permutation count for bi-directional sets
-GSEA_BIDIR_NPERM_MAX   <- 50000L  # stage-2 refinement count when tail hits < 25
-GSEA_SEED              <- 42L     # deterministic RNG seed
-GSEA_EPS               <- 0       # exact adaptive multilevel p-value boundary
+GSEA_MIN_SIZE           <- 5L      # min sites per signature
+GSEA_MIN_BIDIR_ARM_SIZE <- 3L      # min sites per bi-directional arm
+GSEA_MAX_SIZE           <- 500L    # max sites per signature
+GSEA_NPERM              <- 10000L  # fgsea permutation count
+GSEA_BIDIR_NPERM_INIT   <- 5000L   # stage-1 bi-directional perms
+GSEA_BIDIR_NPERM_MAX    <- 50000L  # stage-2 tail refinement perms
+GSEA_SEED               <- 42L     # deterministic RNG seed
+GSEA_EPS                <- 0       # exact adaptive multilevel p-value boundary
 
 # ==============================================================================
 # Section 2: Load and Curate PTMsigDB v2.0.0 (Human Phosphorylation Only)
@@ -311,7 +274,7 @@ if (nrow(file_info) == 0L) {
 message(sprintf("\n[After filters] Will process %d Meta-DPS files", nrow(file_info)))
 
 # ==============================================================================
-# Section 4: Unbiased Krug et al. (2019) PTM-SEA Scoring Helpers
+# Section 4: Bi-Directional PTM-SEA Scoring Helpers
 # ==============================================================================
 
 calc_weighted_es <- function(idx, abs_stats, N, return_details = FALSE) {
@@ -491,6 +454,7 @@ run_bidirectional_ptmsea <- function(bidir_list, stats_sorted, label_map,
 
 run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
                               min_size        = GSEA_MIN_SIZE,
+                              min_bidir_arm   = GSEA_MIN_BIDIR_ARM_SIZE,
                               max_size        = GSEA_MAX_SIZE,
                               n_perm          = GSEA_NPERM,
                               bidir_perm_init = GSEA_BIDIR_NPERM_INIT,
@@ -499,22 +463,30 @@ run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
                               eps             = GSEA_EPS) {
   universe <- names(stats_sorted)
 
-  u_only_sets <- list()
-  d_only_sets <- list()
-  bidir_sets  <- list()
+  u_only_sets  <- list()
+  d_only_sets  <- list()
+  bidir_sets   <- list()
+  u_dropped_kd <- integer(0)
+  d_dropped_ku <- integer(0)
 
   for (sg in names(sig_list)) {
     su <- intersect(sig_list[[sg]]$u, universe)
     sd <- intersect(sig_list[[sg]]$d, universe)
-    m  <- length(su) + length(sd)
+    ku <- length(su)
+    kd <- length(sd)
+    m  <- ku + kd
     if (m < min_size || m > max_size) next
 
-    if (length(su) > 0L && length(sd) == 0L) {
-      u_only_sets[[sg]] <- su
-    } else if (length(su) == 0L && length(sd) > 0L) {
-      d_only_sets[[sg]] <- sd
-    } else {
-      bidir_sets[[sg]]  <- list(u = su, d = sd)
+    if (ku >= min_bidir_arm && kd >= min_bidir_arm) {
+      bidir_sets[[sg]] <- list(u = su, d = sd)
+    } else if (ku >= min_size && ku <= max_size && kd < min_bidir_arm) {
+      # Qualifying 'u' arm only (omit sparse minor 'd' arm)
+      u_only_sets[[sg]]  <- su
+      u_dropped_kd[[sg]] <- as.integer(kd)
+    } else if (kd >= min_size && kd <= max_size && ku < min_bidir_arm) {
+      # Qualifying 'd' arm; omit sparse minor 'u' arm (< min_bidir_arm)
+      d_only_sets[[sg]]  <- sd
+      d_dropped_ku[[sg]] <- as.integer(ku)
     }
   }
 
@@ -535,9 +507,15 @@ run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
     )
     if (!is.null(fg_u) && nrow(fg_u) > 0L) {
       fg_u <- as.data.frame(fg_u)
+      dropped_d <- unname(u_dropped_kd[fg_u$pathway])
+      dropped_d[is.na(dropped_d)] <- 0L
       fg_u$n_up_sites   <- as.integer(fg_u$size)
       fg_u$n_down_sites <- 0L
-      fg_u$scoring_mode <- "unidirectional_u"
+      fg_u$scoring_mode <- ifelse(
+        dropped_d > 0L,
+        "unidirectional_u_sparse_d_omitted",
+        "unidirectional_u"
+      )
       fg_u$leadingEdge  <- vapply(
         fg_u$leadingEdge,
         function(x) paste(format_ptm_leading_edge(x, "up", label_map), collapse = ";"),
@@ -561,11 +539,17 @@ run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
     )
     if (!is.null(fg_d) && nrow(fg_d) > 0L) {
       fg_d <- as.data.frame(fg_d)
+      dropped_u <- unname(d_dropped_ku[fg_d$pathway])
+      dropped_u[is.na(dropped_u)] <- 0L
       fg_d$ES           <- -fg_d$ES
       fg_d$NES          <- -fg_d$NES
       fg_d$n_up_sites   <- 0L
       fg_d$n_down_sites <- as.integer(fg_d$size)
-      fg_d$scoring_mode <- "unidirectional_d"
+      fg_d$scoring_mode <- ifelse(
+        dropped_u > 0L,
+        "unidirectional_d_sparse_u_omitted",
+        "unidirectional_d"
+      )
       fg_d$leadingEdge  <- vapply(
         fg_d$leadingEdge,
         function(x) paste(format_ptm_leading_edge(x, "dn", label_map), collapse = ";"),
@@ -641,8 +625,7 @@ run_meta_ptmsea_one <- function(dps_filepath, stratum, subunit,
     return(NULL)
   }
 
-  # Outcome-independent deduplication of duplicate 15-mer flanking sequences:
-  # Prefer highest `n_datasets`, then highest `total_samples`, then deterministic `phospho_site_id`.
+  # Deduplicate 15-mers by n_datasets, total_samples, then phospho_site_id
   if (anyDuplicated(dps_df$flanking_15mer)) {
     ord_ds  <- if ("n_datasets" %in% names(dps_df))    -as.numeric(dps_df$n_datasets)    else rep(0, nrow(dps_df))
     ord_tot <- if ("total_samples" %in% names(dps_df)) -as.numeric(dps_df$total_samples) else rep(0, nrow(dps_df))
@@ -699,9 +682,10 @@ run_meta_ptmsea_one <- function(dps_filepath, stratum, subunit,
 # ==============================================================================
 
 message("\n============================================================")
-message("  Running Meta-DPS Preranked PTM-SEA (Unbiased Krug et al. 2019)")
+message("  Running Meta-DPS Preranked PTM-SEA")
 message(sprintf("  Collections          : %s", paste(names(all_gene_sets), collapse = ", ")))
-message(sprintf("  Signature size range : [%d, %d]", GSEA_MIN_SIZE, GSEA_MAX_SIZE))
+message(sprintf("  Signature size range : [%d, %d] (bi-directional per-arm min = %d)",
+                GSEA_MIN_SIZE, GSEA_MAX_SIZE, GSEA_MIN_BIDIR_ARM_SIZE))
 message(sprintf("  fgsea nPermSimple    : %d | eps = %g | Seed = %d", GSEA_NPERM, GSEA_EPS, GSEA_SEED))
 message(sprintf("  Bi-directional perms : %d (stage 1) -> %d (tail refinement)",
                 GSEA_BIDIR_NPERM_INIT, GSEA_BIDIR_NPERM_MAX))
@@ -857,8 +841,8 @@ writeLines(
     paste("PTMsigDB file:", PTMSIGDB_FILE),
     paste("Output directory:", OUT_ROOT),
     sprintf(
-      "Parameters: minSize=%d | maxSize=%d | nPermSimple=%d | bidirInit=%d | bidirMax=%d | eps=%g | seed=%d",
-      GSEA_MIN_SIZE, GSEA_MAX_SIZE, GSEA_NPERM,
+      "Parameters: minSize=%d | minBidirArm=%d | maxSize=%d | nPermSimple=%d | bidirInit=%d | bidirMax=%d | eps=%g | seed=%d",
+      GSEA_MIN_SIZE, GSEA_MIN_BIDIR_ARM_SIZE, GSEA_MAX_SIZE, GSEA_NPERM,
       GSEA_BIDIR_NPERM_INIT, GSEA_BIDIR_NPERM_MAX, GSEA_EPS, GSEA_SEED
     ),
     "",

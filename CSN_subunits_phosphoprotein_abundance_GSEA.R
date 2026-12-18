@@ -1,66 +1,9 @@
 ################################################################################
-# CSN Subunits Phosphoprotein Abundance Preranked PTM-SEA Pipeline (Per-Dataset)
+# CSN Subunits Per-Cohort Phosphosite Preranked PTM-SEA
 #
-# Description:
-#   For each CPTAC cohort, TP53 stratum, and CSN predictor (individual subunits,
-#   CSN_SCORE, and resid_*), perform phosphosite-level Set Enrichment Analysis
-#   (PTM-SEA) against human phosphorylation signatures in PTMsigDB v2.0.0 using
-#   limma moderated t-statistics from
-#   CSN_subunits_phosphoprotein_abundance_limma_DPS.R.
-#
-# Methodological Specifications:
-#   1. PTMsigDB v2.0.0 curation & 15-mer flanking indexing:
-#      Explicitly reads the "human" sheet of data_PTMsigDB_all_sites_v2.0.0.xlsx
-#      and filters strictly to phosphorylation sites (`site.ptm == "p"`,
-#      valid 15-mer flanking sequence, and direction in {"u", "d"}), excluding
-#      all non-phosphorylation PTMs (acetylation, methylation, ubiquitination,
-#      glycosylation, and malformed entries). Following Broad's official
-#      flanking-sequence PTMsigDB representation (Krug et al., 2019, MCP),
-#      signatures are indexed directly by 15-mer flanking sequence rather than
-#      mapping flanking sequences to single gene_site strings, preventing
-#      paralog collisions (1,745 shared 15-mers in PTMsigDB) and preserving the
-#      full measured phosphoproteome background universe.
-#   2. Outcome-independent deduplication of duplicate 15-mers:
-#      Rows flagged `is_predictor == TRUE` are excluded. When multiple CPTAC
-#      phosphopeptide rows share the same 15-mer flanking sequence (e.g.,
-#      differing phosphorylation multiplicity or identical paralog peptides),
-#      a single representative row is selected strictly by outcome-independent
-#      criteria: highest per-site non-missing sample count (`n_samples`), then
-#      highest mean signal (`AveExpr`), then deterministic `phospho_site_id`
-#      order (never max |t_statistic|).
-#   3. Unbiased Krug et al. (2019) PTM-SEA on the original N-site universe:
-#      Instead of doubling the ranked vector with sign-flipped duplicates
-#      `c(t, -t)` (which distorts competitive null distributions whenever global
-#      mean(t) != 0 and violates sampling without replacement), all signatures
-#      are scored on the ORIGINAL N-site ranked vector `stats_vec`:
-#      - Unidirectional 'u'-only signatures (including 100% of KINASE-PSP and
-#        KINASE-iKiP): standard two-sided multilevel fgsea (`scoreType = "std"`,
-#        `nPermSimple = GSEA_NPERM`, `eps = GSEA_EPS`, deterministic
-#        `SerialParam(RNGseed = GSEA_SEED)`).
-#      - Unidirectional 'd'-only signatures: standard two-sided multilevel fgsea
-#        on `stats_vec` with negated ES and NES (positive NES = concordant
-#        downregulation of 'd'-sites).
-#      - Bi-directional ('u' and 'd') signatures: exact Krug et al. (2019)
-#        signed enrichment score `ES = ES(S_u) - ES(S_d)` evaluated against a
-#        deterministic competitive permutation null drawing disjoint `|S_u|`
-#        and `|S_d|` index sets without replacement from `1..N`, with adaptive
-#        two-stage refinement (`GSEA_BIDIR_NPERM_INIT` -> `GSEA_BIDIR_NPERM_MAX`)
-#        for tail precision, standard sign-specific NES normalization, and
-#        conditional two-sided permutation p-values.
-#      Benjamini-Hochberg FDR (`padj`) is computed jointly across ALL tested
-#      PTMsigDB signatures per (dataset, stratum, predictor).
-#   4. Downstream meta-analysis compatibility:
-#      Propagates cohort predictor sample size (`n_samples`) into all outputs
-#      so CSN_subunits_phosphoprotein_abundance_GSEA_meta.R performs exact
-#      sample-size-weighted Liptak-Stouffer meta-analysis (w = sqrt(n_samples)).
-#
-# References:
-#   - Krug K et al. (2019) A Curated Resource for Phosphosite-specific
-#     Signature Analysis. Mol Cell Proteomics 18(3):576-593.
-#   - Korotkevich G et al. (2021) Fast gene set enrichment analysis. bioRxiv
-#     doi:10.1101/060012.
-#   - Subramanian A et al. (2005) PNAS 102(43):15545-15550.
-#   - Ritchie ME et al. (2015) Nucleic Acids Res 43(7):e47.
+# Input : Per-cohort phosphosite moderated t-statistics from CSN_subunits_phosphoprotein_abundance_limma_DPS.R and PTMsigDB v2.0.0.
+# Method: Direction-aware PTM-SEA on 15-mer flanking sites (multilevel fgsea for unidirectional; adaptive permutation for bi-directional signatures).
+# Output: Per-cohort and combined PTM-SEA CSV tables with cohort and effective sample sizes.
 ################################################################################
 
 # ==============================================================================
@@ -148,20 +91,20 @@ OUT_ROOT      <- file.path(BASE_DIR, "CSN_subunits_phosphoprotein_abundance_GSEA
 PTMSIGDB_FILE <- file.path(BASE_DIR, "data_PTMsigDB_all_sites_v2.0.0.xlsx")
 dir.create(OUT_ROOT, showWarnings = FALSE, recursive = TRUE)
 
-# ---- 1a. User-configurable subset filters ------------------------------------
-# Leave as NULL to process all available datasets, strata, and predictors.
+# ---- 1a. Subset filters (NULL = all) -----------------------------------------
 DATASETS_TO_RUN <- NULL
 STRATA_TO_RUN   <- NULL
 SUBUNITS_TO_RUN <- NULL
 
 # ---- 1b. PTM-SEA parameters --------------------------------------------------
-GSEA_MIN_SIZE          <- 5L      # minimum overlapping phosphosites per signature
-GSEA_MAX_SIZE          <- 500L    # maximum overlapping phosphosites per signature
-GSEA_NPERM             <- 10000L  # simple permutation count for multilevel fgsea
-GSEA_BIDIR_NPERM_INIT  <- 2000L   # stage-1 permutation count for bi-directional sets
-GSEA_BIDIR_NPERM_MAX   <- 20000L  # stage-2 refinement count when tail hits < 25
-GSEA_SEED              <- 42L     # deterministic RNG seed
-GSEA_EPS               <- 0       # exact adaptive multilevel p-value boundary
+GSEA_MIN_SIZE           <- 5L      # min sites per signature
+GSEA_MIN_BIDIR_ARM_SIZE <- 3L      # min sites per bi-directional arm
+GSEA_MAX_SIZE           <- 500L    # max sites per signature
+GSEA_NPERM              <- 10000L  # fgsea permutation count
+GSEA_BIDIR_NPERM_INIT   <- 5000L   # stage-1 bi-directional perms
+GSEA_BIDIR_NPERM_MAX    <- 50000L  # stage-2 tail refinement perms
+GSEA_SEED               <- 42L     # deterministic RNG seed
+GSEA_EPS                <- 0       # exact adaptive multilevel p-value boundary
 
 # ==============================================================================
 # Section 2: Load and Curate PTMsigDB v2.0.0 (Human Phosphorylation Only)
@@ -173,7 +116,7 @@ message("  Project root   : ", BASE_DIR)
 message("  DPS input root : ", DPS_ROOT)
 message("  Output root    : ", OUT_ROOT)
 message("  Database       : PTMsigDB v2.0.0 (human, site.ptm == 'p', 15-mer flanking)")
-message("  Scoring engine : Unbiased Krug et al. (2019) on original N-site universe")
+message("  Scoring engine : Bi-directional PTM-SEA on original N-site universe")
 message("============================================================\n")
 
 #' Read human phosphorylation signatures from PTMsigDB v2.0.0 indexed by 15-mer
@@ -202,7 +145,7 @@ read_ptmsigdb_human_phospho <- function(fp) {
   dir_clean   <- tolower(trimws(as.character(df$site.direction)))
   gs_annot    <- toupper(sub(":.*$", "", trimws(as.character(df$site.annotation))))
 
-  # Strictly retain human phosphorylation sites with valid 15-mer flanking and u/d direction
+  # Retain human phosphorylation sites with valid 15-mer and u/d direction
   keep <- !is.na(sig_clean) & nzchar(sig_clean) &
     !is.na(ptm_clean) & (ptm_clean == "p") &
     !is.na(flank_clean) & (nchar(flank_clean) == 15L) &
@@ -217,7 +160,7 @@ read_ptmsigdb_human_phospho <- function(fp) {
     stringsAsFactors = FALSE
   )
 
-  # Build human-readable 15-mer -> gene_site(s) annotation map (ONLY for leadingEdge display)
+  # Map 15-mer to gene_site labels for leadingEdge display
   gs_by_flank <- split(df_valid$gene_site, df_valid$flanking)
   flank_to_label <- vapply(gs_by_flank, function(v) {
     v <- sort(unique(v[!is.na(v) & nzchar(v)]))
@@ -225,7 +168,7 @@ read_ptmsigdb_human_phospho <- function(fp) {
     paste(v, collapse = "/")
   }, character(1))
 
-  # Build structured signature list: each entry has disjoint u_sites and d_sites (15-mers)
+  # Build per-signature disjoint u_sites and d_sites lists
   sigs <- sort(unique(df_valid$signature))
   sig_split <- split(df_valid, df_valid$signature)
   signatures <- vector("list", length(sigs))
@@ -241,7 +184,7 @@ read_ptmsigdb_human_phospho <- function(fp) {
     u_set <- unique(sub_df$flanking[sub_df$direction == "u"])
     d_set <- unique(sub_df$flanking[sub_df$direction == "d"])
 
-    # Exclude any 15-mer simultaneously annotated as both 'u' and 'd' in the same signature
+    # Drop 15-mers annotated as both 'u' and 'd' in the same signature
     conflict <- intersect(u_set, d_set)
     if (length(conflict) > 0L) {
       n_conflicts <- n_conflicts + length(conflict)
@@ -351,14 +294,10 @@ if (nrow(file_info) == 0L) {
 message(sprintf("\n[After filters] Will process %d DPS files", nrow(file_info)))
 
 # ==============================================================================
-# Section 4: Unbiased Krug et al. (2019) PTM-SEA Scoring Helpers
+# Section 4: Bi-Directional PTM-SEA Scoring Helpers
 # ==============================================================================
 
 #' Compute exact O(k log k) weighted GSEA enrichment score (gseaParam = 1)
-#'
-#' For sorted hit indices `idx` (subset of 1..N) on decreasingly sorted stats
-#' with absolute weights `abs_stats`, returns ES and optionally peak/trough
-#' positions for exact leading-edge extraction.
 calc_weighted_es <- function(idx, abs_stats, N, return_details = FALSE) {
   k <- length(idx)
   if (k == 0L || k >= N) {
@@ -406,12 +345,7 @@ format_ptm_leading_edge <- function(flanks, tag, label_map) {
   paste0(lbls, "(", tag, ")")
 }
 
-#' Run exact Krug et al. (2019) bi-directional PTM-SEA on original N-site stats
-#'
-#' Evaluates `ES_bi = ES(S_u) - ES(S_d)` against disjoint (k_u, k_d) draws
-#' without replacement from `1..N`. Caches stage-1 permutation nulls across
-#' signatures sharing identical `(k_u, k_d)` sizes and adaptively refines
-#' promising tails up to `n_perm_max` permutations.
+#' Run bi-directional PTM-SEA with cached/adaptive permutation nulls
 run_bidirectional_ptmsea <- function(bidir_list, stats_sorted, label_map,
                                      n_perm_init = GSEA_BIDIR_NPERM_INIT,
                                      n_perm_max  = GSEA_BIDIR_NPERM_MAX,
@@ -438,8 +372,7 @@ run_bidirectional_ptmsea <- function(bidir_list, stats_sorted, label_map,
     det_d <- calc_weighted_es(id, abs_stats, N, return_details = TRUE)
     es_bi <- det_u$es - det_d$es
 
-    # Leading edge: concordant (es_bi >= 0) -> u at top & d at bottom;
-    # discordant (es_bi < 0) -> u at bottom & d at top.
+    # Extract leading edge by enrichment direction
     if (es_bi >= 0) {
       le_u <- if (det_u$es > 0) flk_names[det_u$top_idx] else character(0)
       le_d <- if (det_d$es < 0) flk_names[det_d$bot_idx] else character(0)
@@ -489,7 +422,7 @@ run_bidirectional_ptmsea <- function(bidir_list, stats_sorted, label_map,
     null_cache[[pk]] <- draw_null_es(parts[1], parts[2], n_perm_init)
   }
 
-  # Score each bi-directional signature; refine null to n_perm_max if tail count < 25
+  # Score bi-directional signatures with tail refinement when hit count < 25
   rows_out <- vector("list", n_sigs)
   for (idx_sg in seq_len(n_sigs)) {
     ob <- obs_list[[idx_sg]]
@@ -552,6 +485,7 @@ run_bidirectional_ptmsea <- function(bidir_list, stats_sorted, label_map,
 #' Run unbiased PTM-SEA on a single ranked 15-mer statistic vector
 run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
                               min_size        = GSEA_MIN_SIZE,
+                              min_bidir_arm   = GSEA_MIN_BIDIR_ARM_SIZE,
                               max_size        = GSEA_MAX_SIZE,
                               n_perm          = GSEA_NPERM,
                               bidir_perm_init = GSEA_BIDIR_NPERM_INIT,
@@ -560,22 +494,30 @@ run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
                               eps             = GSEA_EPS) {
   universe <- names(stats_sorted)
 
-  u_only_sets <- list()
-  d_only_sets <- list()
-  bidir_sets  <- list()
+  u_only_sets  <- list()
+  d_only_sets  <- list()
+  bidir_sets   <- list()
+  u_dropped_kd <- integer(0)
+  d_dropped_ku <- integer(0)
 
   for (sg in names(sig_list)) {
     su <- intersect(sig_list[[sg]]$u, universe)
     sd <- intersect(sig_list[[sg]]$d, universe)
-    m  <- length(su) + length(sd)
+    ku <- length(su)
+    kd <- length(sd)
+    m  <- ku + kd
     if (m < min_size || m > max_size) next
 
-    if (length(su) > 0L && length(sd) == 0L) {
-      u_only_sets[[sg]] <- su
-    } else if (length(su) == 0L && length(sd) > 0L) {
-      d_only_sets[[sg]] <- sd
-    } else {
-      bidir_sets[[sg]]  <- list(u = su, d = sd)
+    if (ku >= min_bidir_arm && kd >= min_bidir_arm) {
+      bidir_sets[[sg]] <- list(u = su, d = sd)
+    } else if (ku >= min_size && ku <= max_size && kd < min_bidir_arm) {
+      # Qualifying 'u' arm only (omit sparse minor 'd' arm)
+      u_only_sets[[sg]]  <- su
+      u_dropped_kd[[sg]] <- as.integer(kd)
+    } else if (kd >= min_size && kd <= max_size && ku < min_bidir_arm) {
+      # Qualifying 'd' arm; omit sparse minor 'u' arm (< min_bidir_arm)
+      d_only_sets[[sg]]  <- sd
+      d_dropped_ku[[sg]] <- as.integer(ku)
     }
   }
 
@@ -597,9 +539,15 @@ run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
     )
     if (!is.null(fg_u) && nrow(fg_u) > 0L) {
       fg_u <- as.data.frame(fg_u)
+      dropped_d <- unname(u_dropped_kd[fg_u$pathway])
+      dropped_d[is.na(dropped_d)] <- 0L
       fg_u$n_up_sites   <- as.integer(fg_u$size)
       fg_u$n_down_sites <- 0L
-      fg_u$scoring_mode <- "unidirectional_u"
+      fg_u$scoring_mode <- ifelse(
+        dropped_d > 0L,
+        "unidirectional_u_sparse_d_omitted",
+        "unidirectional_u"
+      )
       fg_u$leadingEdge  <- vapply(
         fg_u$leadingEdge,
         function(x) paste(format_ptm_leading_edge(x, "up", label_map), collapse = ";"),
@@ -609,7 +557,7 @@ run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
     }
   }
 
-  # 2. Unidirectional 'd'-only signatures via exact multilevel fgsea (ES/NES negated)
+  # 2. Unidirectional 'd'-only signatures via fgsea (negated ES/NES)
   if (length(d_only_sets) > 0L) {
     set.seed(as.integer(seed) + 1L)
     fg_d <- fgsea::fgsea(
@@ -624,12 +572,18 @@ run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
     )
     if (!is.null(fg_d) && nrow(fg_d) > 0L) {
       fg_d <- as.data.frame(fg_d)
+      dropped_u <- unname(d_dropped_ku[fg_d$pathway])
+      dropped_u[is.na(dropped_u)] <- 0L
       # Flip sign: positive NES = concordant downregulation of 'd'-sites
       fg_d$ES           <- -fg_d$ES
       fg_d$NES          <- -fg_d$NES
       fg_d$n_up_sites   <- 0L
       fg_d$n_down_sites <- as.integer(fg_d$size)
-      fg_d$scoring_mode <- "unidirectional_d"
+      fg_d$scoring_mode <- ifelse(
+        dropped_u > 0L,
+        "unidirectional_d_sparse_u_omitted",
+        "unidirectional_d"
+      )
       fg_d$leadingEdge  <- vapply(
         fg_d$leadingEdge,
         function(x) paste(format_ptm_leading_edge(x, "dn", label_map), collapse = ";"),
@@ -639,7 +593,7 @@ run_ptmsea_engine <- function(stats_sorted, sig_list, label_map,
     }
   }
 
-  # 3. Bi-directional ('u' + 'd') signatures via exact Krug et al. (2019) permutation
+  # 3. Bi-directional ('u' + 'd') signatures via adaptive permutation
   if (length(bidir_sets) > 0L) {
     fg_bi <- run_bidirectional_ptmsea(
       bidir_list   = bidir_sets,
@@ -676,13 +630,34 @@ run_ptmsea_one <- function(dps_filepath, ds_id, stratum, subunit,
                            sig_list, coll_label, label_map) {
   dps_df <- data.table::fread(dps_filepath, header = TRUE)
 
-  # Capture cohort-level sample size for downstream GSEA meta-analysis weighting
+  # Record sample size and effective N (for TP53_interaction)
   n_samples_cohort <- if ("n_samples_total" %in% names(dps_df)) {
     as.integer(dps_df$n_samples_total[1])
   } else if ("n_samples" %in% names(dps_df)) {
     as.integer(max(dps_df$n_samples, na.rm = TRUE))
   } else {
     NA_integer_
+  }
+  n_samples_mut_cohort <- if ("n_samples_MUT_total" %in% names(dps_df)) {
+    as.integer(dps_df$n_samples_MUT_total[1])
+  } else {
+    NA_integer_
+  }
+  n_samples_wt_cohort <- if ("n_samples_WT_total" %in% names(dps_df)) {
+    as.integer(dps_df$n_samples_WT_total[1])
+  } else {
+    NA_integer_
+  }
+  n_samples_eff_cohort <- if ("n_samples_eff_total" %in% names(dps_df) &&
+                              is.finite(dps_df$n_samples_eff_total[1])) {
+    as.numeric(dps_df$n_samples_eff_total[1])
+  } else if (stratum == "TP53_interaction" &&
+             is.finite(n_samples_mut_cohort) && is.finite(n_samples_wt_cohort) &&
+             (n_samples_mut_cohort + n_samples_wt_cohort) > 0) {
+    4 * as.numeric(n_samples_mut_cohort) * as.numeric(n_samples_wt_cohort) /
+      (as.numeric(n_samples_mut_cohort) + as.numeric(n_samples_wt_cohort))
+  } else {
+    as.numeric(n_samples_cohort)
   }
 
   # Exclude predictor-construct phosphosites
@@ -696,7 +671,7 @@ run_ptmsea_one <- function(dps_filepath, ds_id, stratum, subunit,
     return(NULL)
   }
 
-  # Extract 15-mer flanking sequence (prefer pre-parsed column; else parse field 4)
+  # Extract 15-mer flanking sequence
   if ("flanking_15mer" %in% names(dps_df)) {
     flk <- toupper(trimws(as.character(dps_df$flanking_15mer)))
   } else {
@@ -717,9 +692,7 @@ run_ptmsea_one <- function(dps_filepath, ds_id, stratum, subunit,
     return(NULL)
   }
 
-  # Outcome-independent deduplication of duplicate 15-mer flanking sequences:
-  # Prefer highest per-site non-missing sample count (`n_samples`), then highest
-  # mean signal (`AveExpr`), then deterministic `phospho_site_id` order.
+  # Deduplicate 15-mers by n_samples, AveExpr, then phospho_site_id
   if (anyDuplicated(dps_df$flanking_15mer)) {
     ord_n   <- if ("n_samples" %in% names(dps_df)) -as.numeric(dps_df$n_samples) else rep(0, nrow(dps_df))
     ord_ave <- if ("AveExpr" %in% names(dps_df))   -as.numeric(dps_df$AveExpr)   else rep(0, nrow(dps_df))
@@ -756,12 +729,16 @@ run_ptmsea_one <- function(dps_filepath, ds_id, stratum, subunit,
   ptm_res$csn_subunit    <- subunit
   ptm_res$collection     <- coll_label
   ptm_res$n_samples      <- n_samples_cohort
+  ptm_res$n_samples_MUT  <- n_samples_mut_cohort
+  ptm_res$n_samples_WT   <- n_samples_wt_cohort
+  ptm_res$n_samples_eff  <- n_samples_eff_cohort
   ptm_res$n_ranked_sites <- length(stats_sorted)
   ptm_res$n_ptmsigdb_hit <- n_in_ptm
 
   col_order <- c(
     "dataset", "stratum", "csn_subunit", "collection",
-    "n_samples", "n_ranked_sites", "n_ptmsigdb_hit",
+    "n_samples", "n_samples_MUT", "n_samples_WT", "n_samples_eff",
+    "n_ranked_sites", "n_ptmsigdb_hit",
     "pathway", "scoring_mode", "n_up_sites", "n_down_sites",
     "pval", "padj", "log2err", "ES", "NES", "size", "leadingEdge"
   )
@@ -778,9 +755,10 @@ run_ptmsea_one <- function(dps_filepath, ds_id, stratum, subunit,
 # ==============================================================================
 
 message("\n============================================================")
-message("  Running Preranked PTM-SEA (Unbiased Krug et al. 2019)")
+message("  Running Preranked PTM-SEA")
 message(sprintf("  Collections          : %s", paste(names(all_gene_sets), collapse = ", ")))
-message(sprintf("  Signature size range : [%d, %d]", GSEA_MIN_SIZE, GSEA_MAX_SIZE))
+message(sprintf("  Signature size range : [%d, %d] (bi-directional per-arm min = %d)",
+                GSEA_MIN_SIZE, GSEA_MAX_SIZE, GSEA_MIN_BIDIR_ARM_SIZE))
 message(sprintf("  fgsea nPermSimple    : %d | eps = %g | Seed = %d", GSEA_NPERM, GSEA_EPS, GSEA_SEED))
 message(sprintf("  Bi-directional perms : %d (stage 1) -> %d (tail refinement)",
                 GSEA_BIDIR_NPERM_INIT, GSEA_BIDIR_NPERM_MAX))
@@ -848,7 +826,7 @@ for (i in seq_len(nrow(file_info))) {
 }
 
 # ==============================================================================
-# Section 7: Combined and Summary Outputs (Strictly from Current Run)
+# Section 7: Combined and Summary Outputs
 # ==============================================================================
 
 if (length(all_gsea_results) > 0L) {
@@ -893,6 +871,7 @@ if (length(all_gsea_results) > 0L) {
     dplyr::group_by(dataset, stratum, csn_subunit, collection) %>%
     dplyr::summarise(
       n_samples             = dplyr::first(n_samples),
+      n_samples_eff         = round(dplyr::first(n_samples_eff), 2),
       n_ranked_sites        = dplyr::first(n_ranked_sites),
       n_ptmsigdb_hit        = dplyr::first(n_ptmsigdb_hit),
       n_signatures_tested   = dplyr::n(),
@@ -939,8 +918,8 @@ writeLines(
     paste("PTMsigDB file:", PTMSIGDB_FILE),
     paste("Output directory:", OUT_ROOT),
     sprintf(
-      "Parameters: minSize=%d | maxSize=%d | nPermSimple=%d | bidirInit=%d | bidirMax=%d | eps=%g | seed=%d",
-      GSEA_MIN_SIZE, GSEA_MAX_SIZE, GSEA_NPERM,
+      "Parameters: minSize=%d | minBidirArm=%d | maxSize=%d | nPermSimple=%d | bidirInit=%d | bidirMax=%d | eps=%g | seed=%d",
+      GSEA_MIN_SIZE, GSEA_MIN_BIDIR_ARM_SIZE, GSEA_MAX_SIZE, GSEA_NPERM,
       GSEA_BIDIR_NPERM_INIT, GSEA_BIDIR_NPERM_MAX, GSEA_EPS, GSEA_SEED
     ),
     "",

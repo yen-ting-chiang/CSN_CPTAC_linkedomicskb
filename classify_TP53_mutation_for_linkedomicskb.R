@@ -1,34 +1,9 @@
 ################################################################################
-# Binary TP53 Somatic Mutation Classification for CPTAC Datasets (LinkedOmicsKB)
+# Binary TP53 Somatic Mutation Classification (CPTAC)
 #
-# Description:
-#   Classify tumor samples across 10 CPTAC cohorts into binary TP53 somatic
-#   mutation strata:
-#     - TP53_MUT (mt = 1, wt = 0): harbors >= 1 qualifying non-synonymous coding
-#       or canonical splice-site TP53 somatic mutation.
-#     - TP53_WT  (wt = 1, mt = 0): harbors no TP53 somatic mutation, or only
-#       synonymous (Silent) / intronic (Intron) TP53 variants.
-#
-# Classification Criteria (Standard WES MAF Convention):
-#   1. Sample universe: all sequenced tumor samples present in each cohort's
-#      whole-exome sequencing MAF file (*_somatic_mutation.maf, GRCh38.p13).
-#   2. Qualifying TP53_MUT Variant_Classification categories:
-#      - Missense_Mutation, Nonsense_Mutation, Splice_Site,
-#        Translation_Start_Site, Nonstop_Mutation,
-#        Frame_Shift_Del, Frame_Shift_Ins, In_Frame_Del, In_Frame_Ins
-#      - Unknown (somatic multi-nucleotide substitutions, Variant_Type = MNP,
-#        in LinkedOmicsKB MAFs), restricted to annotated non-synonymous coding
-#        events (ExonicFunc.refGene present and != "synonymous SNV").
-#   3. Excluded (non-qualifying) variants retained as TP53_WT (recorded in
-#      `excluded_silent_intron_variants` for auditability and sensitivity
-#      analyses):
-#      - Silent, Intron, 3'UTR, 5'UTR, 3'Flank, 5'Flank, IGR, RNA, Splice_Region
-#      - Unknown variants with ExonicFunc.refGene == "synonymous SNV"
-#
-# Downstream Compatibility:
-#   Generates `<output_dir>/<CANCER>_TP53_classification.csv` containing
-#   `sample_id`, `wt`, and `mt` (integer 0/1 indicators) required by all
-#   downstream CSN transcriptomic, proteomic, and phosphoproteomic scripts.
+# Input : Per-cohort WES somatic mutation MAF files across 10 CPTAC tumor cohorts.
+# Method: Classify tumors as TP53_MUT (>= 1 non-synonymous coding, canonical splice-site, or exon-end splice-donor synonymous variant) vs TP53_WT.
+# Output: Per-cohort and combined TP53 classification CSV/XLSX tables and variant summary.
 ################################################################################
 
 # ==============================================================================
@@ -84,8 +59,7 @@ base_path <- resolve_base_path()
 cancer_types <- c("BRCA", "CCRCC", "COAD", "GBM", "HNSCC",
                   "LSCC", "LUAD", "OV", "PDAC", "UCEC")
 
-# Cohorts excluded from TP53-stratified downstream models due to extreme class
-# imbalance (< 10 samples in either TP53_MUT or TP53_WT), annotated in summary
+# Cohorts excluded from TP53-stratified models (< 10 MUT or WT samples)
 cohorts_excluded_from_stratification <- c("CCRCC", "LSCC", "OV")
 
 # Standard non-synonymous coding and canonical splice-site MAF categories
@@ -100,6 +74,10 @@ qualifying_variant_classes <- c(
   "In_Frame_Del",
   "In_Frame_Ins"
 )
+
+# Canonical exon-end (-1 donor) splice-disrupting synonymous TP53 mutations (c.375G>A/C/T, c.672G>A)
+CANONICAL_SPLICE_SYN_CDNA_REGEX <- "(^|[:;,\\s])c\\.(G?375[ACT]|375G>[ACT]|G?672A|672G>A)($|[:;,\\s])"
+CANONICAL_SPLICE_SYN_PROT_REGEX <- "(^|[:;,\\s])p\\.(T125T|E224E)($|[:;,\\s])"
 
 # Validate input MAF existence upfront
 maf_paths <- setNames(
@@ -132,7 +110,7 @@ clean_maf_field <- function(x) {
   x
 }
 
-#' Extract a regex match from RefGene annotation strings (e.g., c.G524A or p.R175H)
+#' Extract regex match from RefGene annotation strings
 extract_refgene_token <- function(text_vec, pattern) {
   vapply(text_vec, function(s) {
     if (is.na(s)) return(NA_character_)
@@ -141,29 +119,63 @@ extract_refgene_token <- function(text_vec, pattern) {
   }, character(1), USE.NAMES = FALSE)
 }
 
+#' Identify canonical exon-end (-1 donor) splice-disrupting synonymous TP53 mutations
+is_canonical_splice_synonymous_tp53 <- function(variant_class,
+                                                transcript_label = NULL,
+                                                protein_label    = NULL,
+                                                aachange_refgene = NULL) {
+  vc <- clean_maf_field(variant_class)
+  n  <- length(vc)
+  is_syn_class <- !is.na(vc) & (vc %in% c("Silent", "Unknown"))
+
+  match_regex <- function(x, pat) {
+    if (is.null(x)) return(rep(FALSE, n))
+    x_clean <- clean_maf_field(x)
+    !is.na(x_clean) & grepl(pat, x_clean, perl = TRUE)
+  }
+
+  hit_cdna <- match_regex(transcript_label, CANONICAL_SPLICE_SYN_CDNA_REGEX) |
+    match_regex(aachange_refgene, CANONICAL_SPLICE_SYN_CDNA_REGEX)
+  hit_prot <- match_regex(protein_label, CANONICAL_SPLICE_SYN_PROT_REGEX) |
+    match_regex(aachange_refgene, CANONICAL_SPLICE_SYN_PROT_REGEX)
+
+  is_syn_class & (hit_cdna | hit_prot)
+}
+
 #' Determine whether each TP53 MAF row qualifies for TP53_MUT
-is_qualifying_tp53_mutation <- function(variant_class, exonic_func) {
+is_qualifying_tp53_mutation <- function(variant_class,
+                                        exonic_func,
+                                        transcript_label = NULL,
+                                        protein_label    = NULL,
+                                        aachange_refgene = NULL) {
   vc <- clean_maf_field(variant_class)
   ef <- tolower(clean_maf_field(exonic_func))
 
   is_standard_nonsyn <- !is.na(vc) & (vc %in% qualifying_variant_classes)
 
-  # LinkedOmicsKB encodes exonic MNPs as Variant_Classification == "Unknown";
-  # include them only when ExonicFunc.refGene is annotated (i.e., exonic) and
-  # is NOT a synonymous SNV.
+  # Include exonic non-synonymous MNPs tagged as Unknown
   is_nonsyn_mnp <- !is.na(vc) & (vc == "Unknown") &
     !is.na(ef) & ef != "synonymous snv"
 
-  is_standard_nonsyn | is_nonsyn_mnp
+  # Include canonical exon-end splice-disrupting synonymous TP53 mutations
+  is_splice_syn <- is_canonical_splice_synonymous_tp53(
+    variant_class    = vc,
+    transcript_label = transcript_label,
+    protein_label    = protein_label,
+    aachange_refgene = aachange_refgene
+  )
+
+  is_standard_nonsyn | is_nonsyn_mnp | is_splice_syn
 }
 
 #' Annotate cleaned transcript and protein labels for TP53 MAF records
 prepare_tp53_records <- function(df) {
   if (nrow(df) == 0) {
-    df$TumorVAF_num     <- numeric(0)
-    df$transcript_label <- character(0)
-    df$protein_label    <- character(0)
-    df$is_qualifying    <- logical(0)
+    df$TumorVAF_num         <- numeric(0)
+    df$transcript_label     <- character(0)
+    df$protein_label        <- character(0)
+    df$is_splice_synonymous <- logical(0)
+    df$is_qualifying        <- logical(0)
     return(df)
   }
 
@@ -188,8 +200,7 @@ prepare_tp53_records <- function(df) {
            ifelse(!is.na(tx_from_gd), tx_from_gd, genomic_id))
   )
 
-  # Fallback protein change from AAChange.refGene; for canonical splice-site
-  # mutations without an amino-acid change, record splice cDNA/genomic label
+  # Fallback protein change from AAChange.refGene or splice cDNA/genomic label
   aa_from_refgene <- extract_refgene_token(df$AAChange.refGene, "p\\.[^:,;]+")
   df$protein_label <- ifelse(
     !is.na(df$aaChange), df$aaChange,
@@ -199,9 +210,19 @@ prepare_tp53_records <- function(df) {
                   "[Not Available]"))
   )
 
+  df$is_splice_synonymous <- is_canonical_splice_synonymous_tp53(
+    variant_class    = df$Variant_Classification,
+    transcript_label = df$transcript_label,
+    protein_label    = df$protein_label,
+    aachange_refgene = df$AAChange.refGene
+  )
+
   df$is_qualifying <- is_qualifying_tp53_mutation(
-    df$Variant_Classification,
-    df$ExonicFunc.refGene
+    variant_class    = df$Variant_Classification,
+    exonic_func      = df$ExonicFunc.refGene,
+    transcript_label = df$transcript_label,
+    protein_label    = df$protein_label,
+    aachange_refgene = df$AAChange.refGene
   )
 
   df
@@ -245,21 +266,26 @@ for (ds_cancer in cancer_types) {
 
   # Extract and deduplicate TP53 somatic records
   tp53_raw <- mut_df %>%
-    filter(Hugo_Symbol == "TP53") %>%
-    select(all_of(required_maf_cols)) %>%
-    distinct(
+    dplyr::filter(Hugo_Symbol == "TP53") %>%
+    dplyr::select(dplyr::all_of(required_maf_cols)) %>%
+    dplyr::distinct(
       Tumor_Sample_Barcode, Chromosome, Start_Position, End_Position,
       Reference_Allele, Tumor_Seq_Allele2, Variant_Classification,
       aaChange, .keep_all = TRUE
     )
 
   tp53_records <- prepare_tp53_records(tp53_raw)
+  n_splice_syn_calls <- sum(tp53_records$is_splice_synonymous, na.rm = TRUE)
   cat("  Total unique TP53 variant calls:   ", nrow(tp53_records), "\n")
+  if (n_splice_syn_calls > 0L) {
+    cat("  Canonical splice-donor synonymous calls rescued (c.375G>*/c.672G>A):",
+        n_splice_syn_calls, "\n")
+  }
 
   if (nrow(tp53_records) > 0) {
     qual_df <- tp53_records %>%
-      filter(is_qualifying) %>%
-      mutate(cancer_type = ds_cancer)
+      dplyr::filter(is_qualifying) %>%
+      dplyr::mutate(cancer_type = ds_cancer)
     if (nrow(qual_df) > 0) {
       all_qualifying_muts[[ds_cancer]] <- qual_df
     }
@@ -316,10 +342,9 @@ for (ds_cancer in cancer_types) {
         stringsAsFactors                = FALSE
       )
     } else {
-      # Order multiple qualifying TP53 mutations deterministically:
-      # highest TumorVAF first, then genomic coordinate
+      # Order multiple TP53 mutations by descending TumorVAF then genomic coordinate
       ord <- order(
-        ifelse(is.na(qual_rows$TumorVAF_num), -1, -qual_rows$TumorVAF_num),
+        ifelse(is.na(qual_rows$TumorVAF_num), Inf, -qual_rows$TumorVAF_num),
         qual_rows$Start_Position
       )
       qual_rows <- qual_rows[ord, , drop = FALSE]
@@ -330,9 +355,13 @@ for (ds_cancer in cancer_types) {
         round(max(qual_rows$TumorVAF_num, na.rm = TRUE), 4)
       }
 
-      ef_vec <- ifelse(is.na(qual_rows$ExonicFunc.refGene),
-                       qual_rows$Variant_Classification,
-                       qual_rows$ExonicFunc.refGene)
+      ef_vec <- ifelse(
+        qual_rows$is_splice_synonymous,
+        "synonymous SNV (canonical exon-end splice donor)",
+        ifelse(is.na(qual_rows$ExonicFunc.refGene),
+               qual_rows$Variant_Classification,
+               qual_rows$ExonicFunc.refGene)
+      )
 
       sample_rows[[idx]] <- data.frame(
         sample_id                       = sid,
@@ -352,7 +381,7 @@ for (ds_cancer in cancer_types) {
     }
   }
 
-  sample_results <- bind_rows(sample_rows)
+  sample_results <- dplyr::bind_rows(sample_rows)
 
   # Strict invariant checks
   stopifnot(
@@ -387,7 +416,7 @@ for (ds_cancer in cancer_types) {
 
 cat("Generating combined sample-level classification files...\n")
 
-combined_results <- bind_rows(all_sample_results)
+combined_results <- dplyr::bind_rows(all_sample_results)
 
 combined_csv <- file.path(output_dir, "all_CPTAC_TP53_classification.csv")
 write.csv(combined_results, combined_csv, row.names = FALSE)
@@ -419,32 +448,38 @@ cat("  Saved:", xlsx_file, "\n")
 cat("\nGenerating cohort-level summary statistics...\n")
 
 summary_by_cohort <- combined_results %>%
-  mutate(cancer_type = factor(cancer_type, levels = cancer_types)) %>%
-  group_by(cancer_type) %>%
-  summarise(
-    total_samples                  = n(),
+  dplyr::mutate(cancer_type = factor(cancer_type, levels = cancer_types)) %>%
+  dplyr::group_by(cancer_type) %>%
+  dplyr::summarise(
+    total_samples                  = dplyr::n(),
     TP53_WT_count                  = sum(wt == 1L),
-    TP53_WT_pct                    = round(sum(wt == 1L) / n() * 100, 1),
+    TP53_WT_pct                    = round(sum(wt == 1L) / dplyr::n() * 100, 1),
     TP53_MUT_count                 = sum(mt == 1L),
-    TP53_MUT_pct                   = round(sum(mt == 1L) / n() * 100, 1),
+    TP53_MUT_pct                   = round(sum(mt == 1L) / dplyr::n() * 100, 1),
     multi_hit_TP53_MUT_count       = sum(mt == 1L & n_tp53_mutations > 1L),
+    splice_donor_syn_rescued_count = sum(
+      mt == 1L & grepl("canonical exon-end splice donor", exonic_function, fixed = TRUE)
+    ),
     silent_or_intron_only_WT_count = sum(wt == 1L & !is.na(excluded_silent_intron_variants)),
     included_in_TP53_stratification = ifelse(
-      as.character(first(cancer_type)) %in% cohorts_excluded_from_stratification, "No", "Yes"
+      as.character(dplyr::first(cancer_type)) %in% cohorts_excluded_from_stratification, "No", "Yes"
     ),
     .groups = "drop"
   ) %>%
-  mutate(cancer_type = as.character(cancer_type))
+  dplyr::mutate(cancer_type = as.character(cancer_type))
 
 total_row <- combined_results %>%
-  summarise(
+  dplyr::summarise(
     cancer_type                    = "TOTAL",
-    total_samples                  = n(),
+    total_samples                  = dplyr::n(),
     TP53_WT_count                  = sum(wt == 1L),
-    TP53_WT_pct                    = round(sum(wt == 1L) / n() * 100, 1),
+    TP53_WT_pct                    = round(sum(wt == 1L) / dplyr::n() * 100, 1),
     TP53_MUT_count                 = sum(mt == 1L),
-    TP53_MUT_pct                   = round(sum(mt == 1L) / n() * 100, 1),
+    TP53_MUT_pct                   = round(sum(mt == 1L) / dplyr::n() * 100, 1),
     multi_hit_TP53_MUT_count       = sum(mt == 1L & n_tp53_mutations > 1L),
+    splice_donor_syn_rescued_count = sum(
+      mt == 1L & grepl("canonical exon-end splice donor", exonic_function, fixed = TRUE)
+    ),
     silent_or_intron_only_WT_count = sum(wt == 1L & !is.na(excluded_silent_intron_variants)),
     included_in_TP53_stratification = sprintf(
       "%d of %d cohorts",
@@ -453,7 +488,7 @@ total_row <- combined_results %>%
     )
   )
 
-summary_stats <- bind_rows(summary_by_cohort, total_row)
+summary_stats <- dplyr::bind_rows(summary_by_cohort, total_row)
 
 summary_csv <- file.path(output_dir, "TP53_classification_summary.csv")
 write.csv(summary_stats, summary_csv, row.names = FALSE)
@@ -484,27 +519,31 @@ print(as.data.frame(summary_stats), row.names = FALSE)
 
 cat("\nGenerating qualifying TP53 variant frequency report...\n")
 
-combined_qualifying_muts <- bind_rows(all_qualifying_muts)
+combined_qualifying_muts <- dplyr::bind_rows(all_qualifying_muts)
 
 mutation_detail <- combined_qualifying_muts %>%
-  mutate(
-    exonic_function = ifelse(is.na(ExonicFunc.refGene),
-                             Variant_Classification,
-                             ExonicFunc.refGene)
+  dplyr::mutate(
+    exonic_function = ifelse(
+      is_splice_synonymous,
+      "synonymous SNV (canonical exon-end splice donor)",
+      ifelse(is.na(ExonicFunc.refGene),
+             Variant_Classification,
+             ExonicFunc.refGene)
+    )
   ) %>%
-  group_by(protein_label, transcript_label, Variant_Classification, exonic_function) %>%
-  summarise(
-    n_occurrences = n(),
-    n_samples     = n_distinct(paste(cancer_type, Tumor_Sample_Barcode, sep = "::")),
+  dplyr::group_by(protein_label, transcript_label, Variant_Classification, exonic_function) %>%
+  dplyr::summarise(
+    n_occurrences = dplyr::n(),
+    n_samples     = dplyr::n_distinct(paste(cancer_type, Tumor_Sample_Barcode, sep = "::")),
     cohorts       = paste(sort(unique(cancer_type)), collapse = ", "),
     .groups       = "drop"
   ) %>%
-  rename(
+  dplyr::rename(
     protein_change         = protein_label,
     transcript_change      = transcript_label,
     variant_classification = Variant_Classification
   ) %>%
-  arrange(desc(n_samples), protein_change, transcript_change)
+  dplyr::arrange(dplyr::desc(n_samples), protein_change, transcript_change)
 
 mutation_detail_csv <- file.path(output_dir, "TP53_mutation_detail.csv")
 write.csv(mutation_detail, mutation_detail_csv, row.names = FALSE)

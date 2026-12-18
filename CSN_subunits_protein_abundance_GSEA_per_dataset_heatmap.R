@@ -1,20 +1,9 @@
 ################################################################################
-# CSN Subunits Protein Abundance Per-Dataset GSEA Heatmaps
+# CSN Subunits Protein Per-Dataset GSEA Heatmaps
 #
-# Description:
-#   Generate publication-quality per-cohort heatmaps of GSEA Normalized
-#   Enrichment Scores (NES) across CSN predictors for each CPTAC dataset,
-#   TP53 stratum, and MSigDB collection, consuming outputs from
-#   CSN_subunits_protein_abundance_GSEA.R.
-#
-# Output Versions per (dataset, stratum, collection) [and "_ordered"]:
-#   1. Full predictors (default filename): CSN_SCORE + subunits + resid_*
-#   2. Subunits only (`_subunits_only`): CSN_SCORE + individual subunits
-#      (preserving order and gap between CSN_SCORE and GPS1)
-#   3. Residual subunits only (`_resid_only`): CSN_SCORE + resid_* subunits
-#      (preserving order and gap between CSN_SCORE and resid_GPS1)
-#   Each version exports 600 DPI LZW TIFF, vector PDF, and matching source CSV
-#   (`*_data.csv`), with exact 1:1 square cells and pure black text throughout.
+# Input : Combined per-cohort protein GSEA table from CSN_subunits_protein_abundance_GSEA.R.
+# Method: Render per-cohort 1:1 NES heatmaps (all, subunits_only, resid_only; native and TP53_all-ordered) with shared scales and grey NA tiles.
+# Output: 600 DPI TIFF, vector PDF, and source CSV files.
 ################################################################################
 
 # ==============================================================================
@@ -124,12 +113,15 @@ PRED_VARIANTS <- list(
   )
 )
 
+# Pathway selection when count > top_n + bot_n ("balanced_any_predictor" or "CSN_SCORE")
+NON_HALLMARK_SELECT_MODE <- "balanced_any_predictor"
+MIN_COLOR_LIMIT_NES      <- 2.0  # minimum symmetric +/-NES color scale limit
+
 # ==============================================================================
 # Section 2: Helper Functions
 # ==============================================================================
 
-#' Compute x-axis positions with visual gaps separating CSN_SCORE, individual,
-#' and resid_* predictor blocks
+#' Compute x-axis positions with gaps between predictor blocks
 compute_block_xpos <- function(present_preds, gap = 0.4) {
   block_of <- function(p) {
     if (p == "CSN_SCORE") return(1L)
@@ -152,41 +144,63 @@ compute_block_xpos <- function(present_preds, gap = 0.4) {
   pos_map
 }
 
-.compute_y_order <- function(df_long, coll_tok, top_n = 25L, bot_n = 25L) {
+.compute_y_order <- function(df_long, coll_tok, top_n = 25L, bot_n = 25L,
+                             select_mode = NON_HALLMARK_SELECT_MODE) {
   present <- intersect(PRED_ORDER_ALL, unique(df_long$csn_subunit))
   if (length(present) == 0L) stop("No available predictors.")
 
-  df_long <- df_long %>% dplyr::filter(csn_subunit %in% present, is.finite(NES))
+  df_use <- as.data.frame(df_long) %>%
+    dplyr::filter(csn_subunit %in% present, is.finite(NES))
+  if (nrow(df_use) == 0L) stop("No finite NES values available.")
   is_hallmark <- toupper(coll_tok) %in% c("HALLMARK", "H")
+  has_csn     <- "CSN_SCORE" %in% present
 
-  if ("CSN_SCORE" %in% present) {
-    csn_tbl <- df_long %>%
+  pw_stats <- df_use %>%
+    dplyr::group_by(pathway) %>%
+    dplyr::summarise(
+      max_pos  = max(NES),
+      min_neg  = min(NES),
+      mean_val = mean(NES),
+      .groups  = "drop"
+    )
+
+  if (has_csn) {
+    csn_tbl <- df_use %>%
       dplyr::filter(csn_subunit == "CSN_SCORE") %>%
-      dplyr::distinct(pathway, .keep_all = TRUE)
-    if (!is_hallmark && nrow(csn_tbl) > (top_n + bot_n)) {
-      keep_up <- csn_tbl %>% dplyr::arrange(dplyr::desc(NES)) %>% dplyr::slice_head(n = top_n) %>% dplyr::pull(pathway)
-      keep_dn <- csn_tbl %>% dplyr::arrange(NES)              %>% dplyr::slice_head(n = bot_n) %>% dplyr::pull(pathway)
-      csn_tbl <- csn_tbl %>% dplyr::filter(pathway %in% unique(c(keep_up, keep_dn)))
-    }
-    ord <- csn_tbl %>% dplyr::arrange(dplyr::desc(NES)) %>% dplyr::pull(pathway)
+      dplyr::distinct(pathway, .keep_all = TRUE) %>%
+      dplyr::transmute(pathway = pathway, csn_val = NES)
+    pw_stats <- dplyr::left_join(pw_stats, csn_tbl, by = "pathway")
   } else {
-    mean_tbl <- df_long %>%
-      dplyr::group_by(pathway) %>%
-      dplyr::summarise(m = mean(NES, na.rm = TRUE), .groups = "drop")
-    if (!is_hallmark && nrow(mean_tbl) > (top_n + bot_n)) {
-      keep_up <- mean_tbl %>% dplyr::arrange(dplyr::desc(m)) %>% dplyr::slice_head(n = top_n) %>% dplyr::pull(pathway)
-      keep_dn <- mean_tbl %>% dplyr::arrange(m)              %>% dplyr::slice_head(n = bot_n) %>% dplyr::pull(pathway)
-      mean_tbl <- mean_tbl %>% dplyr::filter(pathway %in% unique(c(keep_up, keep_dn)))
-    }
-    ord <- mean_tbl %>% dplyr::arrange(dplyr::desc(m)) %>% dplyr::pull(pathway)
+    pw_stats$csn_val <- NA_real_
   }
-  ord
+  pw_stats$sort_val <- ifelse(is.finite(pw_stats$csn_val), pw_stats$csn_val, pw_stats$mean_val)
+
+  if (!is_hallmark && nrow(pw_stats) > (top_n + bot_n)) {
+    if (identical(select_mode, "CSN_SCORE") && has_csn) {
+      csn_sub <- pw_stats %>% dplyr::filter(is.finite(csn_val))
+      if (nrow(csn_sub) > (top_n + bot_n)) {
+        keep_up  <- csn_sub %>% dplyr::arrange(dplyr::desc(csn_val), pathway) %>% dplyr::slice_head(n = top_n) %>% dplyr::pull(pathway)
+        keep_dn  <- csn_sub %>% dplyr::arrange(csn_val, pathway)              %>% dplyr::slice_head(n = bot_n) %>% dplyr::pull(pathway)
+        pw_stats <- csn_sub %>% dplyr::filter(pathway %in% unique(c(keep_up, keep_dn)))
+      } else if (nrow(csn_sub) > 0L) {
+        pw_stats <- csn_sub
+      }
+    } else {
+      keep_up  <- pw_stats %>% dplyr::arrange(dplyr::desc(max_pos), dplyr::desc(sort_val), pathway) %>% dplyr::slice_head(n = top_n) %>% dplyr::pull(pathway)
+      keep_dn  <- pw_stats %>% dplyr::arrange(min_neg, sort_val, pathway)                           %>% dplyr::slice_head(n = bot_n) %>% dplyr::pull(pathway)
+      pw_stats <- pw_stats %>% dplyr::filter(pathway %in% unique(c(keep_up, keep_dn)))
+    }
+  }
+
+  pw_stats %>% dplyr::arrange(dplyr::desc(sort_val), pathway) %>% dplyr::pull(pathway)
 }
 
 .make_heatmap_plot <- function(df_long, coll_tok, title_text = NULL,
                                y_order = NULL,
                                pred_subset = PRED_ORDER_ALL,
-                               palette = c(low = "#053061", mid = "#FFFFFF", high = "#67001F")) {
+                               palette = c(low = "#053061", mid = "#FFFFFF", high = "#67001F"),
+                               color_limit_override = NULL,
+                               is_interaction = FALSE) {
   present_preds <- intersect(pred_subset, unique(df_long$csn_subunit))
   if (length(present_preds) == 0L) return(NULL)
 
@@ -194,27 +208,41 @@ compute_block_xpos <- function(present_preds, gap = 0.4) {
     y_order <- .compute_y_order(df_long, coll_tok)
   }
 
-  df_long <- df_long %>%
-    dplyr::filter(csn_subunit %in% present_preds, pathway %in% y_order) %>%
-    dplyr::distinct(pathway, csn_subunit, .keep_all = TRUE) %>%
-    dplyr::mutate(csn_subunit = factor(csn_subunit, levels = present_preds))
-
-  y_levels <- y_order[y_order %in% df_long$pathway]
+  y_levels <- unique(as.character(y_order))
   if (length(y_levels) == 0L) return(NULL)
 
-  pos_map <- compute_block_xpos(present_preds, gap = 0.4)
-  df_long <- df_long %>%
-    dplyr::mutate(
-      pathway = factor(pathway, levels = rev(y_levels)),
-      xpos    = unname(pos_map[as.character(csn_subunit)])
-    )
+  sub_long <- df_long %>%
+    dplyr::filter(csn_subunit %in% present_preds, pathway %in% y_levels) %>%
+    dplyr::distinct(pathway, csn_subunit, .keep_all = TRUE)
+  if (!any(is.finite(sub_long$NES))) return(NULL)
 
-  nes_fin <- df_long$NES[is.finite(df_long$NES)]
-  L <- if (length(nes_fin) > 0L) max(abs(nes_fin), na.rm = TRUE) else 1
-  if (!is.finite(L) || L == 0) L <- 1
+  # Complete full grid so missing cells render in grey
+  pos_map <- compute_block_xpos(present_preds, gap = 0.4)
+  grid_df <- expand.grid(
+    pathway     = y_levels,
+    csn_subunit = present_preds,
+    stringsAsFactors = FALSE
+  )
+  grid_df <- dplyr::left_join(
+    grid_df,
+    sub_long[, c("pathway", "csn_subunit", "NES", "padj"), drop = FALSE],
+    by = c("pathway", "csn_subunit")
+  )
+  grid_df$pathway     <- factor(grid_df$pathway, levels = rev(y_levels))
+  grid_df$csn_subunit <- factor(grid_df$csn_subunit, levels = present_preds)
+  grid_df$xpos        <- unname(pos_map[as.character(grid_df$csn_subunit)])
+
+  nes_fin <- grid_df$NES[is.finite(grid_df$NES)]
+  obs_L   <- if (length(nes_fin) > 0L) max(abs(nes_fin), na.rm = TRUE) else MIN_COLOR_LIMIT_NES
+  L <- if (!is.null(color_limit_override) && is.finite(color_limit_override) && color_limit_override > 0) {
+    max(color_limit_override, MIN_COLOR_LIMIT_NES)
+  } else {
+    max(obs_L, MIN_COLOR_LIMIT_NES)
+  }
+  if (!is.finite(L) || L <= 0) L <- MIN_COLOR_LIMIT_NES
 
   # Compute canvas dimensions for exact 1:1 square cells with unclipped labels
-  n_path      <- nlevels(df_long$pathway)
+  n_path      <- nlevels(grid_df$pathway)
   x_span      <- (max(pos_map[present_preds]) - min(pos_map[present_preds])) + 1.2
   y_span      <- n_path + 0.2
   cell_in     <- 0.24
@@ -224,6 +252,14 @@ compute_block_xpos <- function(present_preds, gap = 0.4) {
   right_in    <- max(1.8, max_x_chars * 0.060 + 1.15)
   W           <- max(5.5, x_span * cell_in + left_in + right_in)
 
+  raw_caption <- if (isTRUE(is_interaction)) {
+    "Black dot: BH FDR < 0.05 | Grey tile: not tested (NA) | Positive NES: TP53_MUT > TP53_WT (MUT - WT)"
+  } else {
+    "Black dot: BH FDR < 0.05 | Grey tile: not tested (NA)"
+  }
+  caption_txt <- paste(strwrap(raw_caption, width = max(44L, floor(W * 10.0))), collapse = "\n")
+  n_cap_lines <- length(strsplit(caption_txt, "\n", fixed = TRUE)[[1]])
+
   title_wrapped <- if (!is.null(title_text) && nzchar(title_text)) {
     paste(strwrap(title_text, width = max(38L, floor(W * 8.0))), collapse = "\n")
   } else {
@@ -231,19 +267,20 @@ compute_block_xpos <- function(present_preds, gap = 0.4) {
   }
   n_title_lines <- if (!is.null(title_wrapped)) length(strsplit(title_wrapped, "\n", fixed = TRUE)[[1]]) else 0L
   top_in        <- max(1.6, max_x_chars * 0.065 + 0.75 + n_title_lines * 0.24)
-  bottom_in     <- 0.55
+  bottom_in     <- 0.55 + max(0L, n_cap_lines - 1L) * 0.18
   H             <- max(4.5, y_span * cell_in + top_in + bottom_in)
 
-  p <- ggplot2::ggplot(df_long, ggplot2::aes(x = xpos, y = pathway, fill = NES)) +
+  p <- ggplot2::ggplot(grid_df, ggplot2::aes(x = xpos, y = pathway, fill = NES)) +
     ggplot2::geom_tile(width = 0.92, height = 0.92, color = NA) +
     ggplot2::geom_point(
-      data = df_long %>% dplyr::filter(is.finite(padj) & padj < 0.05),
+      data = grid_df %>% dplyr::filter(is.finite(padj) & padj < 0.05 & is.finite(NES)),
       ggplot2::aes(x = xpos, y = pathway),
       shape = 16, size = 1.6, color = "black", inherit.aes = FALSE
     ) +
     ggplot2::scale_fill_gradient2(
       low = palette[["low"]], mid = palette[["mid"]], high = palette[["high"]],
-      limits = c(-L, L), midpoint = 0, oob = scales::squish, name = "NES"
+      limits = c(-L, L), midpoint = 0, oob = scales::squish,
+      na.value = "grey85", name = "NES"
     ) +
     ggplot2::scale_x_continuous(
       breaks   = unname(pos_map[present_preds]),
@@ -258,7 +295,7 @@ compute_block_xpos <- function(present_preds, gap = 0.4) {
       x       = NULL,
       y       = NULL,
       title   = title_wrapped,
-      caption = "Black dot: BH FDR < 0.05"
+      caption = caption_txt
     ) +
     ggplot2::theme_minimal(base_size = 11) +
     ggplot2::theme(
@@ -281,12 +318,13 @@ compute_block_xpos <- function(present_preds, gap = 0.4) {
     ) +
     ggplot2::coord_fixed(ratio = 1, clip = "off")
 
-  list(plot = p, width = W, height = H, data = df_long, present_preds = present_preds)
+  list(plot = p, width = W, height = H, data = grid_df, present_preds = present_preds)
 }
 
 build_wide_export <- function(sub_dt, plotted_pathways, present_preds) {
+  ordered_p <- rev(plotted_pathways)
   df_out <- as.data.frame(sub_dt) %>%
-    dplyr::filter(pathway %in% plotted_pathways, csn_subunit %in% present_preds) %>%
+    dplyr::filter(pathway %in% ordered_p, csn_subunit %in% present_preds) %>%
     dplyr::distinct(pathway, csn_subunit, .keep_all = TRUE) %>%
     dplyr::mutate(csn_subunit = factor(csn_subunit, levels = present_preds)) %>%
     dplyr::select(pathway, csn_subunit, NES, padj) %>%
@@ -294,8 +332,12 @@ build_wide_export <- function(sub_dt, plotted_pathways, present_preds) {
       names_from  = csn_subunit,
       values_from = c(NES, padj),
       names_glue  = "{.value}_{csn_subunit}"
-    ) %>%
-    dplyr::arrange(match(pathway, rev(plotted_pathways)))
+    )
+  df_out <- dplyr::left_join(
+    data.frame(pathway = ordered_p, stringsAsFactors = FALSE),
+    df_out,
+    by = "pathway"
+  )
 
   ord_cols <- c(
     "pathway",
@@ -351,15 +393,63 @@ if (length(missing_cols) > 0L) {
 combinations <- unique(df_all[, .(dataset, stratum, collection)])
 combinations <- combinations[order(dataset, stratum, collection)]
 
+# Pre-compute y-orderings and shared symmetric color limits per cohort and scale group
+yo_cache <- list()
+for (i in seq_len(nrow(combinations))) {
+  ds    <- combinations$dataset[i]
+  strat <- combinations$stratum[i]
+  coll  <- combinations$collection[i]
+  yo    <- try(.compute_y_order(df_all[dataset == ds & stratum == strat & collection == coll], coll_tok = coll), silent = TRUE)
+  if (!inherits(yo, "try-error") && length(yo) > 0L) {
+    yo_cache[[paste(ds, strat, coll, sep = "|")]] <- yo
+  }
+}
+
+shared_ds_coll_limits <- list()
+ds_coll_pairs <- unique(combinations[, .(dataset, collection)])
+for (k in seq_len(nrow(ds_coll_pairs))) {
+  ds   <- ds_coll_pairs$dataset[k]
+  coll <- ds_coll_pairs$collection[k]
+  for (grp in c("main", "interaction")) {
+    grp_strata <- combinations[dataset == ds & collection == coll]$stratum
+    grp_strata <- if (grp == "interaction") {
+      grp_strata[grepl("interaction", tolower(grp_strata))]
+    } else {
+      grp_strata[!grepl("interaction", tolower(grp_strata))]
+    }
+    if (length(grp_strata) == 0L) next
+
+    plotted_union <- unique(unlist(lapply(grp_strata, function(st) {
+      yo_cache[[paste(ds, st, coll, sep = "|")]]
+    }), use.names = FALSE))
+    tp53_all_yo <- yo_cache[[paste(ds, "TP53_all", coll, sep = "|")]]
+    if (!is.null(tp53_all_yo)) {
+      plotted_union <- unique(c(plotted_union, tp53_all_yo))
+    }
+
+    grp_dt <- df_all[dataset == ds & collection == coll & stratum %in% grp_strata & csn_subunit %in% PRED_ORDER_ALL]
+    if (length(plotted_union) > 0L) {
+      grp_dt <- grp_dt[pathway %in% plotted_union]
+    }
+    fin_vals <- grp_dt$NES[is.finite(grp_dt$NES)]
+    obs_L    <- if (length(fin_vals) > 0L) max(abs(fin_vals), na.rm = TRUE) else MIN_COLOR_LIMIT_NES
+    shared_ds_coll_limits[[paste(ds, coll, grp, sep = "|")]] <- max(obs_L, MIN_COLOR_LIMIT_NES)
+  }
+}
+
 for (i in seq_len(nrow(combinations))) {
   ds    <- combinations$dataset[i]
   strat <- combinations$stratum[i]
   coll  <- combinations$collection[i]
 
-  message(sprintf("Processing: Dataset = %s | Stratum = %s | Collection = %s", ds, strat, coll))
+  is_inter <- grepl("interaction", tolower(strat))
+  L_share  <- shared_ds_coll_limits[[paste(ds, coll, if (is_inter) "interaction" else "main", sep = "|")]]
+
+  message(sprintf("Processing: Dataset = %s | Stratum = %s | Collection = %s (shared +/-%.2f)",
+                  ds, strat, coll, if (!is.null(L_share)) L_share else NA_real_))
   sub_dt <- df_all[dataset == ds & stratum == strat & collection == coll]
 
-  pal_cell <- if (grepl("interaction", tolower(strat))) {
+  pal_cell <- if (is_inter) {
     c(low = "#2E7D32", mid = "#FFFFFF", high = "#FB8C00")
   } else {
     c(low = "#053061", mid = "#FFFFFF", high = "#67001F")
@@ -372,8 +462,8 @@ for (i in seq_len(nrow(combinations))) {
   safe_coll  <- gsub("[^A-Za-z0-9._-]+", "_", coll)
   base_name  <- sprintf("heatmap_%s_%s_%s", ds, safe_strat, safe_coll)
 
-  yo_native <- try(.compute_y_order(sub_dt, coll_tok = coll), silent = TRUE)
-  if (!inherits(yo_native, "try-error") && length(yo_native) > 0L) {
+  yo_native <- yo_cache[[paste(ds, strat, coll, sep = "|")]]
+  if (!is.null(yo_native) && length(yo_native) > 0L) {
     for (vname in names(PRED_VARIANTS)) {
       vinfo <- PRED_VARIANTS[[vname]]
       ttl <- if (is.null(vinfo$label)) {
@@ -384,11 +474,13 @@ for (i in seq_len(nrow(combinations))) {
       res <- try(
         .make_heatmap_plot(
           sub_dt,
-          coll_tok    = coll,
-          title_text  = ttl,
-          y_order     = yo_native,
-          pred_subset = vinfo$preds,
-          palette     = pal_cell
+          coll_tok             = coll,
+          title_text           = ttl,
+          y_order              = yo_native,
+          pred_subset          = vinfo$preds,
+          palette              = pal_cell,
+          color_limit_override = L_share,
+          is_interaction       = is_inter
         ),
         silent = TRUE
       )
@@ -403,33 +495,32 @@ for (i in seq_len(nrow(combinations))) {
   }
 
   if (strat %in% c("TP53_interaction", "TP53_MUT", "TP53_WT")) {
-    sub_dt_all <- df_all[dataset == ds & stratum == "TP53_all" & collection == coll]
-    if (nrow(sub_dt_all) > 0L) {
-      yo_full <- try(.compute_y_order(sub_dt_all, coll_tok = coll), silent = TRUE)
-      if (!inherits(yo_full, "try-error") && length(yo_full) > 0L) {
-        for (vname in names(PRED_VARIANTS)) {
-          vinfo <- PRED_VARIANTS[[vname]]
-          ttl_ord <- if (is.null(vinfo$label)) {
-            sprintf("%s Protein GSEA (%s | %s; ordered by TP53_all)", ds, strat, coll)
-          } else {
-            sprintf("%s Protein GSEA (%s | %s | %s; ordered by TP53_all)",
-                    ds, strat, coll, vinfo$label)
-          }
-          res_ord <- try(
-            .make_heatmap_plot(
-              sub_dt,
-              coll_tok    = coll,
-              title_text  = ttl_ord,
-              y_order     = yo_full,
-              pred_subset = vinfo$preds,
-              palette     = pal_cell
-            ),
-            silent = TRUE
-          )
-          if (!inherits(res_ord, "try-error") && !is.null(res_ord)) {
-            save_per_dataset_outputs(res_ord, sub_dt, out_dir,
-                                     paste0(base_name, "_ordered", vinfo$suffix))
-          }
+    yo_full <- yo_cache[[paste(ds, "TP53_all", coll, sep = "|")]]
+    if (!is.null(yo_full) && length(yo_full) > 0L) {
+      for (vname in names(PRED_VARIANTS)) {
+        vinfo <- PRED_VARIANTS[[vname]]
+        ttl_ord <- if (is.null(vinfo$label)) {
+          sprintf("%s Protein GSEA (%s | %s; ordered by TP53_all)", ds, strat, coll)
+        } else {
+          sprintf("%s Protein GSEA (%s | %s | %s; ordered by TP53_all)",
+                  ds, strat, coll, vinfo$label)
+        }
+        res_ord <- try(
+          .make_heatmap_plot(
+            sub_dt,
+            coll_tok             = coll,
+            title_text           = ttl_ord,
+            y_order              = yo_full,
+            pred_subset          = vinfo$preds,
+            palette              = pal_cell,
+            color_limit_override = L_share,
+            is_interaction       = is_inter
+          ),
+          silent = TRUE
+        )
+        if (!inherits(res_ord, "try-error") && !is.null(res_ord)) {
+          save_per_dataset_outputs(res_ord, sub_dt, out_dir,
+                                   paste0(base_name, "_ordered", vinfo$suffix))
         }
       }
     }

@@ -1,20 +1,9 @@
 ################################################################################
-# CSN Subunits Phosphoprotein Abundance Meta-DPS Phosphosite-Set Member Heatmaps
+# CSN Subunits Meta-DPS Phosphosite-Set Member Heatmaps
 #
-# Description:
-#   Generate publication-quality phosphosite-level heatmaps of pan-cancer
-#   Liptak-Stouffer meta Z-scores for the top or bottom N phosphosites within
-#   selected PTMsigDB v2.0.0 signatures, ranked by CSN_SCORE meta Z-score.
-#   Consumes outputs from CSN_subunits_phosphoprotein_abundance_limma_DPS_meta.R.
-#
-# Output Versions per (stratum, phosphosite set, direction):
-#   1. Full predictors (default filename): Z_CSN_SCORE + subunits + RESIDUAL_*
-#   2. Subunits only (`_subunits_only`): Z_CSN_SCORE + individual subunits
-#      (preserving order and gap between Z_CSN_SCORE and Z_GPS1)
-#   3. Residual subunits only (`_resid_only`): Z_CSN_SCORE + Z_RESIDUAL_*
-#      (preserving order and gap between Z_CSN_SCORE and Z_RESIDUAL_GPS1)
-#   Each version exports 600 DPI LZW TIFF, vector PDF, and matching source CSV
-#   (`*_data.csv`), with exact 1:1 square cells and pure black text throughout.
+# Input : Pan-cancer meta-DPS outputs and PTMsigDB v2.0.0 human phosphorylation signatures.
+# Method: Rank top/bottom phosphosites per signature by direction-aligned CSN_SCORE Meta Z after isoform deduplication; shared scales across variants.
+# Output: 600 DPI TIFF, vector PDF, and source CSV files (all, subunits_only, resid_only).
 ################################################################################
 
 # ==============================================================================
@@ -188,8 +177,31 @@ ptm_df <- data.frame(
   stringsAsFactors = FALSE
 )
 
-ptmsigdb_flank_sets <- lapply(split(ptm_df$flanking, ptm_df$signature), unique)
-ptmsigdb_flank_sets[lengths(ptmsigdb_flank_sets) == 0L] <- NULL
+# Build per-signature 15-mer direction lookup (excluding ambiguous u/d sites)
+sig_names_all <- sort(unique(ptm_df$signature))
+sig_split_df  <- split(ptm_df, ptm_df$signature)
+ptmsigdb_sig_dir <- vector("list", length(sig_names_all))
+names(ptmsigdb_sig_dir) <- sig_names_all
+n_ptm_conflicts <- 0L
+
+for (sg in sig_names_all) {
+  sub_sg   <- sig_split_df[[sg]]
+  u_flanks <- unique(sub_sg$flanking[sub_sg$direction == "u"])
+  d_flanks <- unique(sub_sg$flanking[sub_sg$direction == "d"])
+  conflict <- intersect(u_flanks, d_flanks)
+  if (length(conflict) > 0L) {
+    n_ptm_conflicts <- n_ptm_conflicts + length(conflict)
+    u_flanks <- setdiff(u_flanks, conflict)
+    d_flanks <- setdiff(d_flanks, conflict)
+  }
+  if (length(u_flanks) == 0L && length(d_flanks) == 0L) next
+  ptmsigdb_sig_dir[[sg]] <- c(
+    setNames(rep("u", length(u_flanks)), u_flanks),
+    setNames(rep("d", length(d_flanks)), d_flanks)
+  )
+}
+ptmsigdb_sig_dir <- Filter(Negate(is.null), ptmsigdb_sig_dir)
+ptmsigdb_flank_sets <- lapply(ptmsigdb_sig_dir, names)
 
 flank_to_annot <- vapply(
   split(ptm_df$gene_site, ptm_df$flanking),
@@ -200,8 +212,8 @@ flank_to_annot <- vapply(
   character(1)
 )
 
-message(sprintf("[PTMsigDB] Loaded %d human phosphorylation signatures (%d unique 15-mer flanks)",
-                length(ptmsigdb_flank_sets), length(flank_to_annot)))
+message(sprintf("[PTMsigDB] Loaded %d human phosphorylation signatures (%d unique 15-mer flanks; %d conflicting u&d entries removed)",
+                length(ptmsigdb_flank_sets), length(flank_to_annot), n_ptm_conflicts))
 
 # ==============================================================================
 # Section 3: Helper Functions
@@ -306,18 +318,22 @@ read_stratum_data <- function(stratum) {
 
 #' Plot top or bottom N phosphosite members of a PTMsigDB signature
 plot_phosphosite_set_heatmap <- function(df_long, ps_set_name, stratum,
-                                         direction   = c("top", "bottom"),
-                                         n_sites     = N_SITES,
-                                         pred_subset = PRED_ORDER,
-                                         variant_lbl = NULL) {
+                                         direction            = c("top", "bottom"),
+                                         n_sites              = N_SITES,
+                                         pred_subset          = PRED_ORDER,
+                                         variant_lbl          = NULL,
+                                         color_limit_override = NULL) {
   direction <- match.arg(direction)
 
-  if (!(ps_set_name %in% names(ptmsigdb_flank_sets))) {
+  if (!(ps_set_name %in% names(ptmsigdb_sig_dir))) {
     warning("Phosphosite set not found in PTMsigDB human phospho catalog: ", ps_set_name)
     return(NULL)
   }
 
-  ps_flanks <- ptmsigdb_flank_sets[[ps_set_name]]
+  sig_dir_map <- ptmsigdb_sig_dir[[ps_set_name]]
+  ps_flanks   <- names(sig_dir_map)
+  has_d_sites <- any(sig_dir_map == "d")
+
   df_sub <- df_long[
     !is.na(df_long$flanking_15mer) & (df_long$flanking_15mer %in% ps_flanks),
     , drop = FALSE
@@ -327,12 +343,15 @@ plot_phosphosite_set_heatmap <- function(df_long, ps_set_name, stratum,
     return(NULL)
   }
 
-  df_sub$display_label      <- paste0(df_sub$gene_symbol, "_", df_sub$phospho_site)
+  df_sub$ptm_direction      <- unname(sig_dir_map[df_sub$flanking_15mer])
+  df_sub$display_label      <- if (has_d_sites) {
+    paste0(df_sub$gene_symbol, "_", df_sub$phospho_site, " [", df_sub$ptm_direction, "]")
+  } else {
+    paste0(df_sub$gene_symbol, "_", df_sub$phospho_site)
+  }
   df_sub$ptmsigdb_gene_site <- unname(flank_to_annot[df_sub$flanking_15mer])
 
-  # Select one canonical phospho_site_id per display_label using strictly
-  # outcome-independent coverage criteria on Z_CSN_SCORE so every heatmap row
-  # tracks a single consistent peptide across all predictors and variants.
+  # Deduplicate identical-peptide isoform rows by coverage on Z_CSN_SCORE
   df_csn <- df_sub[df_sub$predictor == "Z_CSN_SCORE" & is.finite(df_sub$meta_Z_score), , drop = FALSE]
   if (nrow(df_csn) == 0L) {
     message("  No Z_CSN_SCORE records found to order phosphosites for ", ps_set_name, " in ", stratum)
@@ -343,12 +362,21 @@ plot_phosphosite_set_heatmap <- function(df_long, ps_set_name, stratum,
   ord_tot  <- ifelse(is.finite(df_csn$total_samples), -df_csn$total_samples, Inf)
   ord_mult <- extract_multiplicity(df_csn$phospho_site_id)
   df_csn   <- df_csn[order(ord_ds, ord_tot, ord_mult, df_csn$phospho_site_id), , drop = FALSE]
+  gene_flank_key <- paste(df_csn$gene_symbol, df_csn$flanking_15mer, sep = "||")
+  df_csn   <- df_csn[!duplicated(gene_flank_key), , drop = FALSE]
   df_csn   <- df_csn[!duplicated(df_csn$display_label), , drop = FALSE]
 
+  # Rank by direction-aligned CSN_SCORE Meta Z; display observed Meta Z
+  df_csn$concordant_Z <- ifelse(
+    df_csn$ptm_direction == "d",
+    -df_csn$meta_Z_score,
+    df_csn$meta_Z_score
+  )
+
   df_csn <- if (direction == "top") {
-    df_csn[order(-df_csn$meta_Z_score, df_csn$display_label), , drop = FALSE]
+    df_csn[order(-df_csn$concordant_Z, df_csn$display_label), , drop = FALSE]
   } else {
-    df_csn[order(df_csn$meta_Z_score, df_csn$display_label), , drop = FALSE]
+    df_csn[order(df_csn$concordant_Z, df_csn$display_label), , drop = FALSE]
   }
 
   selected_csn   <- utils::head(df_csn, n_sites)
@@ -365,20 +393,43 @@ plot_phosphosite_set_heatmap <- function(df_long, ps_set_name, stratum,
   ]
   df_plot$display_label <- unname(id_to_label[df_plot$phospho_site_id])
   df_plot <- df_plot[!duplicated(paste(df_plot$phospho_site_id, df_plot$predictor, sep = "||")), , drop = FALSE]
-  df_plot$display_label <- factor(df_plot$display_label, levels = rev(ordered_labels))
 
   pos_map <- compute_block_xpos(present_preds, gap = 0.4)
-  df_plot$xpos <- unname(pos_map[df_plot$predictor])
 
-  palette <- if (grepl("interaction", tolower(stratum))) {
+  # Complete full grid so untested cells render in grey
+  grid_plot <- expand.grid(
+    display_label = ordered_labels,
+    predictor     = present_preds,
+    stringsAsFactors = FALSE
+  )
+  grid_plot <- dplyr::left_join(
+    grid_plot,
+    df_plot[, c("display_label", "predictor", "meta_Z_score", "meta_BH_FDR"), drop = FALSE],
+    by = c("display_label", "predictor")
+  )
+  grid_plot$display_label <- factor(grid_plot$display_label, levels = rev(ordered_labels))
+  grid_plot$xpos          <- unname(pos_map[grid_plot$predictor])
+
+  is_interaction <- grepl("interaction", tolower(stratum))
+  palette <- if (is_interaction) {
     c(low = "#2E7D32", mid = "#FFFFFF", high = "#FB8C00")
   } else {
     c(low = "#053061", mid = "#FFFFFF", high = "#67001F")
   }
 
-  z_fin <- df_plot$meta_Z_score[is.finite(df_plot$meta_Z_score)]
-  L <- if (length(z_fin) > 0L) ceiling(max(abs(z_fin), na.rm = TRUE)) else 1
-  if (!is.finite(L) || L == 0) L <- 1
+  # Shared symmetric color limit across all predictor variants
+  z_all_fin <- df_sub$meta_Z_score[
+    df_sub$phospho_site_id %in% selected_ids &
+      df_sub$predictor %in% PRED_ORDER &
+      is.finite(df_sub$meta_Z_score)
+  ]
+  obs_L <- if (length(z_all_fin) > 0L) ceiling(max(abs(z_all_fin), na.rm = TRUE)) else 1
+  L <- if (!is.null(color_limit_override) && is.finite(color_limit_override) && color_limit_override > 0) {
+    color_limit_override
+  } else {
+    obs_L
+  }
+  if (!is.finite(L) || L <= 0) L <- 1
 
   dir_label <- sprintf("%s %d", direction, length(ordered_labels))
   raw_title <- if (is.null(variant_lbl)) {
@@ -398,22 +449,34 @@ plot_phosphosite_set_heatmap <- function(df_long, ps_set_name, stratum,
   right_in    <- max(1.9, max_x_chars * 0.062 + 1.15)
   W           <- max(5.8, x_span * cell_in + left_in + right_in)
 
+  raw_caption <- if (has_d_sites) {
+    "Black dot: meta BH FDR < 0.05 | Grey tile: not tested (NA) | [u]/[d]: PTMsigDB up/down site (ranked by direction-aligned CSN_SCORE Meta Z; tile fill shows observed Meta Z)"
+  } else {
+    "Black dot: meta BH FDR < 0.05 | Grey tile: not tested (NA)"
+  }
+  if (is_interaction) {
+    raw_caption <- paste0(raw_caption, " | Positive Meta Z: TP53_MUT > TP53_WT (MUT - WT)")
+  }
+  caption_txt <- paste(strwrap(raw_caption, width = max(44L, floor(W * 10.0))), collapse = "\n")
+  n_cap_lines <- length(strsplit(caption_txt, "\n", fixed = TRUE)[[1]])
+
   title_wrapped <- paste(strwrap(raw_title, width = max(36L, floor(W * 8.0))), collapse = "\n")
   n_title_lines <- length(strsplit(title_wrapped, "\n", fixed = TRUE)[[1]])
   top_in        <- max(1.7, max_x_chars * 0.068 + 0.75 + n_title_lines * 0.24)
-  bottom_in     <- 0.55
+  bottom_in     <- 0.55 + max(0L, n_cap_lines - 1L) * 0.18
   H             <- max(4.5, y_span * cell_in + top_in + bottom_in)
 
-  p <- ggplot2::ggplot(df_plot, ggplot2::aes(x = xpos, y = display_label, fill = meta_Z_score)) +
+  p <- ggplot2::ggplot(grid_plot, ggplot2::aes(x = xpos, y = display_label, fill = meta_Z_score)) +
     ggplot2::geom_tile(width = 0.92, height = 0.92, color = NA) +
     ggplot2::geom_point(
-      data = dplyr::filter(df_plot, is.finite(meta_BH_FDR) & meta_BH_FDR < 0.05),
+      data = dplyr::filter(grid_plot, is.finite(meta_BH_FDR) & meta_BH_FDR < 0.05 & is.finite(meta_Z_score)),
       ggplot2::aes(x = xpos, y = display_label),
       shape = 16, size = 1.6, color = "black", inherit.aes = FALSE
     ) +
     ggplot2::scale_fill_gradient2(
       low = palette[["low"]], mid = palette[["mid"]], high = palette[["high"]],
-      limits = c(-L, L), midpoint = 0, oob = scales::squish, name = "Meta Z"
+      limits = c(-L, L), midpoint = 0, oob = scales::squish,
+      na.value = "grey85", name = "Meta Z"
     ) +
     ggplot2::scale_x_continuous(
       breaks   = unname(pos_map[present_preds]),
@@ -428,7 +491,7 @@ plot_phosphosite_set_heatmap <- function(df_long, ps_set_name, stratum,
       x       = NULL,
       y       = NULL,
       title   = title_wrapped,
-      caption = "Black dot: meta BH FDR < 0.05"
+      caption = caption_txt
     ) +
     ggplot2::theme_minimal(base_size = 11) +
     ggplot2::theme(
@@ -458,11 +521,11 @@ plot_phosphosite_set_heatmap <- function(df_long, ps_set_name, stratum,
     ) %>%
     dplyr::select(
       display_label, phospho_site_id, gene_symbol, phospho_site,
-      flanking_15mer, ptmsigdb_gene_site, predictor, meta_Z_score, meta_BH_FDR
+      flanking_15mer, ptmsigdb_gene_site, ptm_direction, predictor, meta_Z_score, meta_BH_FDR
     ) %>%
     tidyr::pivot_wider(
       id_cols     = c(display_label, phospho_site_id, gene_symbol, phospho_site,
-                      flanking_15mer, ptmsigdb_gene_site),
+                      flanking_15mer, ptmsigdb_gene_site, ptm_direction),
       names_from  = predictor,
       values_from = c(meta_Z_score, meta_BH_FDR)
     ) %>%
@@ -470,7 +533,7 @@ plot_phosphosite_set_heatmap <- function(df_long, ps_set_name, stratum,
 
   ord_cols <- c(
     "display_label", "phospho_site_id", "gene_symbol", "phospho_site",
-    "flanking_15mer", "ptmsigdb_gene_site",
+    "flanking_15mer", "ptmsigdb_gene_site", "ptm_direction",
     intersect(paste0("meta_Z_score_", present_preds), names(df_wide)),
     intersect(paste0("meta_BH_FDR_",  present_preds), names(df_wide))
   )
